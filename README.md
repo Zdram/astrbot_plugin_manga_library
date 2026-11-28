@@ -6,6 +6,8 @@
 
 **astrbot_plugin_manga_library**
 
+<img src="https://count.getloli.com/@astrbot-plugin-manga-library?name=astrbot-plugin-manga-library&theme=booru-jaypee&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" alt="visitors">
+
 在聊天里搜漫画、看热榜、在线读、下章节、追更新 —— 由你自己的 Suwayomi 驱动的 AstrBot 漫画插件
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-1b5e4a?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
