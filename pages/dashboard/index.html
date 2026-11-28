@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>漫画图书馆 · 管理面板</title>
+  <link rel="stylesheet" href="./dashboard.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div class="brand">
+        <img class="brand-mark" src="./logo.png" alt="" width="43" height="43" />
+        <h1>漫画图书馆 <span>管理面板</span></h1>
+      </div>
+      <button id="refreshBtn" class="btn" type="button">
+        <span class="refresh-icon" aria-hidden="true">↻</span>
+        <span id="refreshLabel">刷新状态</span>
+      </button>
+    </header>
+
+    <section id="connection" class="health" aria-label="连接状态" aria-live="polite">
+      <div class="health-status">
+        <span class="health-dot" aria-hidden="true"></span>
+        <div class="health-text">
+          <strong id="connTitle">正在检查连接</strong>
+          <span id="connMeta">正在读取服务状态</span>
+        </div>
+      </div>
+      <div class="latency">
+        <span>请求延迟</span>
+        <strong id="connLatency">—</strong>
+      </div>
+    </section>
+
+    <dl class="metrics" aria-label="概览统计">
+      <div class="metric"><dt>书架漫画</dt><dd id="libraryCount">—</dd></div>
+      <div class="metric"><dt>漫画源</dt><dd id="sourceCount">—</dd></div>
+      <div class="metric"><dt>订阅会话</dt><dd id="subSessions">—</dd></div>
+      <div class="metric"><dt>订阅作品</dt><dd id="subCount">—</dd></div>
+      <div class="metric"><dt>订阅章节</dt><dd id="subChapters">—</dd></div>
+      <div class="metric"><dt>下载 / 阅读会话</dt><dd id="pendingJobs">—</dd></div>
+    </dl>
+
+    <div class="workspace">
+      <div class="workspace-tabs" id="workspaceTabs" role="tablist" aria-label="管理内容">
+        <button id="settingsTab" type="button" role="tab" aria-controls="settingsPanel" aria-selected="true">配置与开关</button>
+        <button id="subscriptionsTab" type="button" role="tab" aria-controls="subscriptionsPanel" aria-selected="false" tabindex="-1">订阅概览</button>
+      </div>
+
+      <section id="settingsPanel" role="tabpanel" aria-labelledby="settingsTab">
+        <form id="configForm">
+          <div class="settings-layout">
+            <nav class="settings-nav" id="settingsNav" aria-label="配置分组"></nav>
+            <div class="settings-fields" id="configFields">
+              <p class="empty">正在读取插件配置…</p>
+            </div>
+          </div>
+          <div class="settings-footer" id="settingsFooter">
+            <div class="settings-feedback">
+              <span class="config-state" id="configState"></span>
+              <span class="notice" id="saveNotice" role="status"></span>
+            </div>
+            <div class="settings-actions">
+              <button id="resetBtn" class="btn reset" type="button" disabled>恢复默认设置</button>
+              <button id="saveBtn" class="btn primary" type="submit" disabled>保存配置</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section id="subscriptionsPanel" class="subscriptions" role="tabpanel" aria-labelledby="subscriptionsTab" hidden>
+        <div class="subscription-tabs" id="subscriptionTabs" role="tablist" aria-label="订阅类型">
+          <button id="worksTab" type="button" role="tab" aria-controls="worksPanel" aria-selected="true">作品 <span id="worksCount" class="tab-count"></span></button>
+          <button id="artistsTab" type="button" role="tab" aria-controls="artistsPanel" aria-selected="false" tabindex="-1">画师 <span id="artistsCount" class="tab-count"></span></button>
+          <button id="tagsTab" type="button" role="tab" aria-controls="tagsPanel" aria-selected="false" tabindex="-1">标签 <span id="tagsCount" class="tab-count"></span></button>
+        </div>
+        <p id="subscriptionNotice" class="notice subscription-notice" role="status"></p>
+        <div id="worksPanel" role="tabpanel" aria-labelledby="worksTab" class="subs-body"><p class="empty">正在读取订阅…</p></div>
+        <div id="artistsPanel" role="tabpanel" aria-labelledby="artistsTab" class="subs-body" hidden><p class="empty">正在读取订阅…</p></div>
+        <div id="tagsPanel" role="tabpanel" aria-labelledby="tagsTab" class="subs-body" hidden><p class="empty">正在读取订阅…</p></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="subscriptionDeleteDialog" class="delete-dialog" aria-labelledby="subscriptionDeleteTitle" aria-describedby="subscriptionDeleteContext subscriptionDeleteHelp">
+    <h2 id="subscriptionDeleteTitle">删除订阅？</h2>
+    <p id="subscriptionDeleteName" class="delete-name"></p>
+    <p id="subscriptionDeleteContext" class="delete-context"></p>
+    <p id="subscriptionDeleteHelp" class="hint">删除后，该会话将停止接收这条订阅的更新。</p>
+    <p id="subscriptionDeleteError" class="notice error" role="alert"></p>
+    <div class="delete-actions">
+      <button id="subscriptionDeleteCancel" class="btn" type="button" autofocus>取消</button>
+      <button id="subscriptionDeleteConfirm" class="btn remove-confirm" type="button">删除订阅</button>
+    </div>
+  </dialog>
+  <script src="./app.js"></script>
+</body>
+</html>

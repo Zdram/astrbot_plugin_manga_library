@@ -1,0 +1,5423 @@
+import asyncio
+import html
+import json
+import random
+import re
+import shutil
+import threading
+import time
+import urllib.parse
+import zipfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from PIL import Image as PILImage
+from pydantic import Field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+
+from astrbot.api import logger
+from astrbot.api.event import MessageEventResult
+from astrbot.api.message_components import File as AstrFile
+from astrbot.api.message_components import Image, Plain
+from astrbot.api.star import Context, Star, StarTools
+from astrbot.core.agent.run_context import ContextWrapper
+from astrbot.core.agent.tool import FunctionTool, ToolExecResult
+from astrbot.core.astr_agent_context import AstrAgentContext
+
+from .comic_cards import (
+    CHAPTER_CONTINUATION_PAGE_SIZE,
+    CHAPTER_FIRST_PAGE_SIZE,
+    PAPER,
+    RED,
+    WORKS_PER_CARD,
+    render_chapter_cards,
+    render_collection_cards,
+    render_search_cards,
+    render_subscription_notice,
+)
+from .state_store import read_json_object, write_json_object
+from .suwayomi_client import ConnectionSettings, SuwayomiClient
+
+try:
+    from quart import request
+except Exception:
+    request = None
+
+_PLUGIN_NAME = "astrbot_plugin_manga_library"
+PAGE_API_PREFIX = f"/{_PLUGIN_NAME}/page"
+_plugin_context: Context | None = None
+_plugin_config: Any = None
+_dashboard_settings: dict[str, Any] = {}
+_dashboard_lock = threading.RLock()
+
+_client: SuwayomiClient | None = None
+_state_lock = threading.RLock()
+
+
+# 每个会话最近的搜索结果与章节列表，供 suwayomi_download 按编号解析。
+_recent_search_results: dict[str, list[dict]] = {}
+_recent_chapters: dict[str, dict] = {}
+_pending_jobs: dict[str, dict] = {}
+_reading_sessions: dict[str, dict] = {}
+_subscription_lock = threading.RLock()
+_search_state_lock = threading.Lock()
+_subscription_task: asyncio.Task | None = None
+
+# 标签抓取池：每个“源/标签”最多保留 3 个池，跨会话按 LRU 淘汰。
+_TAG_POOL_PAGES = 5
+_TAG_POOL_MAX = 3
+
+# 画师抓取池：与标签池分开存储，顺序取批、中文优先，最多保留 3 个。
+_ARTIST_POOL_PAGES = 5
+_ARTIST_POOL_MAX = 3
+
+# manga id -> 章节列表缓存，避免同一部漫画反复 fetch。
+_CHAPTER_CACHE_TTL = 300
+_chapter_cache: dict[int, tuple[float, dict]] = {}
+_cache_lock = threading.Lock()
+_cache_generation = 0
+_sources_cache: dict[str, Any] = {"ts": None, "list": []}
+
+_KNOWN_SOURCE_IDS = {
+    "禁漫天堂": "6286738698187452081",
+    "哔咔漫画": "5768337869316468367",
+    "拷贝漫画": "6696312508930833206",
+    "ExHentai": "6024400692103629868",
+}
+
+_SOURCE_ALIASES = {
+    "禁漫天堂": ("禁漫", "禁漫天堂", "jmana", "jm"),
+    "哔咔漫画": ("哔咔", "哔咔漫画", "picacg", "bika"),
+    "拷贝漫画": ("拷贝", "拷贝漫画", "copymanga", "copy"),
+    "ExHentai": (
+        "E站",
+        "ExHentai",
+        "exhentai",
+        "里站",
+        "EX站",
+        "表站",
+        "E-Hentai",
+        "e-hentai",
+        "ehentai",
+        "绅士漫画",
+        "E站里站",
+        "E站表站",
+    ),
+}
+
+# 热榜统一入口：日榜=过去24小时/今天，周榜=过去7天/这周，月榜=过去30天/本月。
+_RANGE_VALUES = {"day": 1, "week": 2, "month": 3}
+_RANGE_ALIASES = {
+    "day": ("日", "日榜", "今天", "今日", "过去24小时", "24小时"),
+    "week": ("周", "周榜", "这周", "本周", "过去7天", "7天"),
+    "month": ("月", "月榜", "本月", "过去30天", "30天"),
+}
+
+_CN_GENRE_TOKENS = (
+    "中文",
+    "汉化",
+    "漢化",
+    "禁漫汉化组",
+    "禁漫漢化組",
+    "简体",
+    "簡體",
+    "繁体",
+    "繁體",
+)
+
+_EXCLUDED_JM_GENRE_TOKENS = (
+    "禁漫去碼",
+    "禁漫去码",
+)
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0"
+)
+
+_CHAPTER_PAGES_PER_MESSAGE = 2
+_SYNOPSIS_MAX_CHARS = 150
+_UPDATE_CARD_MAX_CHAPTERS = 24
+
+_STATUS_EMOJI = {
+    "ONGOING": "连载中",
+    "COMPLETED": "已完结",
+    "LICENSED": "已授权",
+    "PUBLISHING_FINISHED": "已完结",
+    "CANCELLED": "已停刊",
+    "ON_HIATUS": "休刊中",
+    "UNKNOWN": "未知",
+}
+
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_BLOCK_TAG_RE = re.compile(
+    r"<\s*(?:br|/?p|/?div|/?li|/?section|/?article|/?h[1-6]|/?ul|/?ol|/?blockquote)\b[^>]*>",
+    re.IGNORECASE,
+)
+_SCRIPT_STYLE_RE = re.compile(
+    r"<\s*(script|style)\b[^>]*>.{0,4096}?<\s*/\s*\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PLACEHOLDER_DESC_RE = re.compile(
+    r"^\s*(?:叙述|简介|描述|剧情|剧情简介|概要|Synopsis|Description)\s*[:：]\s*$",
+    re.IGNORECASE,
+)
+
+
+def _status_text(status: str) -> str:
+    return _STATUS_EMOJI.get(status or "UNKNOWN", "未知")
+
+
+def _cfg(key: str, default: Any) -> Any:
+    settings = _dashboard_settings
+    if key in settings:
+        return settings[key]
+    cfg = _plugin_config
+    if cfg is None:
+        return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default) or default
+
+
+def _cfg_bool(key: str, default: bool) -> bool:
+    value = _cfg(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _seen_ids_max() -> int:
+    try:
+        return max(100, int(_cfg("seen_ids_max", 3000) or 3000))
+    except (TypeError, ValueError):
+        return 3000
+
+
+def _card_color(value: Any, default: str) -> str:
+    v = str(value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+        return v
+    return default
+
+
+def _badge_color() -> str:
+    return _card_color(_cfg("card_badge_color", PAPER), PAPER)
+
+
+def _badge_text_color() -> str:
+    return _card_color(_cfg("card_badge_text_color", RED), RED)
+
+
+def _data_dir() -> Path:
+    d = StarTools.get_data_dir(_PLUGIN_NAME)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _downloads_dir() -> Path:
+    d = _data_dir() / "downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _state_path() -> Path:
+    return _data_dir() / "state.json"
+
+
+def _read_state() -> dict:
+    with _state_lock:
+        return read_json_object(_state_path())
+
+
+def _write_state(patch: dict) -> None:
+    with _state_lock:
+        state = _read_state()
+        state.update(patch)
+        write_json_object(_state_path(), state)
+
+
+_CONFIG_SCHEMA = read_json_object(
+    Path(__file__).with_name("_conf_schema.json"), encoding="utf-8-sig"
+)
+_CONF_DEFAULTS = {key: field["default"] for key, field in _CONFIG_SCHEMA.items()}
+_DASHBOARD_SECRET_KEYS = frozenset({"suwayomi_auth_password", "suwayomi_auth_token"})
+
+
+def _load_dashboard_settings() -> None:
+    global _dashboard_settings
+    state = _read_state()
+    stored = state.get("dashboard_settings")
+    if isinstance(stored, dict):
+        _dashboard_settings = dict(stored)
+    else:
+        _dashboard_settings = {}
+
+
+def _coerce_dashboard_value(key: str, value: Any) -> Any:
+    field_type = _CONFIG_SCHEMA[key]["type"]
+    if field_type == "bool":
+        if isinstance(value, bool):
+            return value
+        return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+    if field_type == "int":
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return _CONF_DEFAULTS[key]
+    if field_type == "string":
+        text = str(value or "")
+        return text if key in _DASHBOARD_SECRET_KEYS else text.strip()
+    return value
+
+
+def _dashboard_snapshot() -> dict[str, Any]:
+    snap = {}
+    for key, default in _CONF_DEFAULTS.items():
+        value = _cfg(key, default)
+        if key in _DASHBOARD_SECRET_KEYS:
+            snap[key] = ""
+            snap[f"{key}_set"] = bool(value)
+        else:
+            snap[key] = value
+    return snap
+
+
+def _plugin_config_file() -> Path:
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        base = Path(get_astrbot_data_path())
+    except Exception:
+        base = _data_dir().parent.parent
+    return base / "config" / f"{_PLUGIN_NAME}_config.json"
+
+
+def _sync_dashboard_to_plugin_config(cleaned: dict) -> int:
+    """把面板保存的值同步写回 AstrBot 插件配置，让配置页与面板保持一致。"""
+    if not cleaned:
+        return 0
+    saved = 0
+    path = _plugin_config_file()
+    try:
+        if not path.exists():
+            return 0
+        data = read_json_object(path, encoding="utf-8-sig")
+        data.update(cleaned)
+        saved = len(cleaned)
+        write_json_object(path, data, encoding="utf-8-sig")
+    except Exception as exc:
+        logger.warning("suwayomi: 同步面板配置到插件配置失败: %s", exc)
+        return 0
+    cfg = _plugin_config
+    if isinstance(cfg, dict):
+        for key, value in cleaned.items():
+            cfg[key] = value
+    elif cfg is not None:
+        try:
+            for key, value in cleaned.items():
+                setattr(cfg, key, value)
+        except Exception:
+            pass
+    return saved
+
+
+def _restore_plugin_config_defaults() -> int:
+    """把面板管理范围内的插件配置键恢复为默认值（认证密钥除外），并同步内存。"""
+    path = _plugin_config_file()
+    restored = 0
+    try:
+        data = read_json_object(path, encoding="utf-8-sig")
+        for key, default in _CONF_DEFAULTS.items():
+            if key in _DASHBOARD_SECRET_KEYS:
+                continue
+            data[key] = default
+            restored += 1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_object(path, data, encoding="utf-8-sig")
+    except Exception as exc:
+        logger.warning("suwayomi: 恢复默认设置失败: %s", exc)
+        return 0
+    cfg = _plugin_config
+    if isinstance(cfg, dict):
+        for key, default in _CONF_DEFAULTS.items():
+            if key not in _DASHBOARD_SECRET_KEYS:
+                cfg[key] = default
+    elif cfg is not None:
+        try:
+            for key, default in _CONF_DEFAULTS.items():
+                if key not in _DASHBOARD_SECRET_KEYS:
+                    setattr(cfg, key, default)
+        except Exception:
+            pass
+    return restored
+
+
+def _dashboard_save_settings(updates: dict, action: str = "") -> tuple[bool, str]:
+    global _cache_generation, _dashboard_settings
+    with _dashboard_lock:
+        previous_connection = _connection_settings()
+        if action in ("reset", "reset_defaults"):
+            _write_state({"dashboard_settings": {}})
+            _dashboard_settings = {}
+            if action == "reset_defaults":
+                restored = _restore_plugin_config_defaults()
+                message = (
+                    f"已恢复默认设置（同步插件配置 {restored} 项；认证密钥保持不变）。"
+                )
+            else:
+                message = "已清除管理面板保存的全部配置覆盖。"
+        else:
+            if not isinstance(updates, dict):
+                return False, "设置格式不正确。"
+            cleaned = {
+                key: _coerce_dashboard_value(key, value)
+                for key, value in updates.items()
+                if key in _CONF_DEFAULTS
+                and (key not in _DASHBOARD_SECRET_KEYS or str(value or "") != "")
+            }
+            if not cleaned:
+                return False, "没有可保存的配置项。"
+            settings = {**_dashboard_settings, **cleaned}
+            _write_state({"dashboard_settings": settings})
+            _dashboard_settings = settings
+            synced = _sync_dashboard_to_plugin_config(cleaned)
+            message = (
+                f"已保存 {len(cleaned)} 项面板配置并同步到插件配置（{synced} 项）。"
+            )
+        if previous_connection != _connection_settings():
+            with _cache_lock:
+                _chapter_cache.clear()
+                _sources_cache["ts"] = None
+                _cache_generation += 1
+        return True, message
+
+
+def _dashboard_status_snapshot() -> dict[str, Any]:
+    started = time.time()
+    connected = False
+    error = ""
+    latency_ms = None
+    library_count = None
+    source_count = None
+    try:
+        data = _gql(
+            "query { mangas(condition: { inLibrary: true }, first: 0) { totalCount } }",
+            timeout=max(15, _request_timeout()),
+        )
+        library_count = (data.get("data") or {}).get("mangas", {}).get("totalCount")
+        source_count = len(_fetch_sources(force=True))
+        connected = True
+        latency_ms = round((time.time() - started) * 1000)
+    except Exception as exc:
+        error = str(exc)[:300]
+    return {
+        "connected": connected,
+        "error": error,
+        "latency_ms": latency_ms,
+        "suwayomi_url": _suwayomi_url(),
+        "library_count": library_count,
+        "source_count": source_count,
+        **_dashboard_subscription_snapshot(_load_subscriptions()),
+        "pending_jobs": len(_pending_jobs),
+        "reading_sessions": len(_reading_sessions),
+        "default_source": _default_source_name(),
+        "config": _dashboard_snapshot(),
+        "dashboard_overrides": sorted(_dashboard_settings.keys()),
+    }
+
+
+def _suwayomi_url() -> str:
+    return (_cfg("suwayomi_url", "http://127.0.0.1:4567") or "").strip().rstrip("/")
+
+
+def _request_timeout() -> int:
+    return max(10, int(_cfg("request_timeout", 30) or 30))
+
+
+def _connection_settings() -> ConnectionSettings:
+    with _dashboard_lock:
+        return ConnectionSettings(
+            base_url=_suwayomi_url(),
+            auth_mode=str(_cfg("suwayomi_auth_mode", "none") or "none").strip().lower(),
+            username=str(_cfg("suwayomi_auth_username", "") or "").strip(),
+            password=str(_cfg("suwayomi_auth_password", "") or ""),
+            token=str(_cfg("suwayomi_auth_token", "") or "").strip(),
+        )
+
+
+def _gql(
+    query: str, variables: dict | None = None, timeout: float | None = None
+) -> dict:
+    if (client := _client) is None:
+        raise RuntimeError("Suwayomi client is unavailable")
+    return client.graphql(
+        _connection_settings(), query, variables or {}, timeout or _request_timeout()
+    )
+
+
+def _http_download(url: str, dest: Path, timeout: float | None = None) -> None:
+    if (client := _client) is None:
+        raise RuntimeError("Suwayomi client is unavailable")
+    with (
+        client.asset(
+            _connection_settings(), url, timeout or _request_timeout()
+        ) as response,
+        dest.open("wb") as output,
+    ):
+        for chunk in response.iter_bytes(256 * 1024):
+            output.write(chunk)
+
+
+def _http_bytes(url: str, timeout: float | None = None) -> bytes:
+    if (client := _client) is None:
+        raise RuntimeError("Suwayomi client is unavailable")
+    with client.asset(
+        _connection_settings(), url, timeout or _request_timeout()
+    ) as response:
+        return response.read()
+
+
+def _fetch_sources(force: bool = False) -> list[dict]:
+    with _cache_lock:
+        generation = _cache_generation
+        cached_at = _sources_cache["ts"]
+        if not force and cached_at is not None and time.monotonic() - cached_at < 60:
+            return _sources_cache["list"]
+    data = _gql(
+        "query { sources { nodes { id displayName lang } } }",
+        timeout=max(20, _request_timeout()),
+    )
+    nodes = (data.get("data") or {}).get("sources", {}).get("nodes") or []
+    with _cache_lock:
+        if generation == _cache_generation:
+            _sources_cache.update(ts=time.monotonic(), list=nodes)
+    return nodes
+
+
+def _source_label(source: dict) -> str:
+    sid = str(source.get("id") or "")
+    for nice, known_id in _KNOWN_SOURCE_IDS.items():
+        if sid == known_id:
+            return nice
+    return str(source.get("displayName") or f"源{sid}")
+
+
+def _find_source(name_or_id: str) -> dict | None:
+    text = (name_or_id or "").strip()
+    if not text:
+        return None
+    try:
+        sources = _fetch_sources()
+    except Exception:
+        sources = []
+    lowered = text.lower()
+    # 精确 id 优先
+    for src in sources:
+        if str(src.get("id") or "") == text:
+            return src
+    # alias 匹配
+    best_key = None
+    for nice, aliases in _SOURCE_ALIASES.items():
+        if any(a.lower() == lowered for a in aliases):
+            best_key = nice
+            break
+    if best_key:
+        known_id = _KNOWN_SOURCE_IDS.get(best_key)
+        for src in sources:
+            if str(src.get("id") or "") == known_id:
+                return src
+            if best_key == _source_label(src):
+                return src
+        if known_id:
+            return {"id": known_id, "displayName": best_key, "lang": "zh"}
+    # 包含匹配
+    for src in sources:
+        label = _source_label(src)
+        if (
+            text in label
+            or label.split(" (")[0] in text
+            or text in str(src.get("displayName") or "")
+        ):
+            return src
+    return None
+
+
+def _default_source_name() -> str:
+    state = _read_state()
+    return (
+        (state.get("default_source") or "").strip()
+        or str(_cfg("default_source", "禁漫天堂")).strip()
+        or "禁漫天堂"
+    )
+
+
+def _source_order() -> list[dict]:
+    names = ["禁漫天堂", "哔咔漫画", "拷贝漫画"]
+    by_id = {}
+    try:
+        for src in _fetch_sources():
+            by_id[str(src.get("id") or "")] = src
+    except Exception:
+        by_id = {}
+    result = []
+    for nice in names:
+        known_id = _KNOWN_SOURCE_IDS.get(nice)
+        if known_id and known_id in by_id:
+            result.append(by_id[known_id])
+        else:
+            result.append({"id": known_id, "displayName": nice, "lang": "zh"})
+    # 补上其它非本地源，保持稳定顺序
+    # E-Hentai 等扩展会在 Suwayomi 注册多个语言变体（displayName 如 "E-Hentai (EN)"），
+    # 这里按 displayName 去掉 “（语言） ” 后缀做基底去重，只保留第一个变体，避免全局搜索重复抓 17 个源。
+    seen = {str(s.get("id") or "") for s in result}
+    seen_bases = {str(s.get("displayName") or "").split(" (")[0] for s in result}
+    for src in by_id.values():
+        sid = str(src.get("id") or "")
+        if sid in seen or sid == "0":
+            continue
+        disp = str(src.get("displayName") or "")
+        base = disp.split(" (")[0]
+        if base in seen_bases and disp != base:
+            continue
+        result.append(src)
+        seen.add(sid)
+        seen_bases.add(base)
+    return result
+
+
+def _normalize_jm_keyword(keyword: str) -> str | None:
+    k = keyword.strip()
+    if re.fullmatch(r"jm\d+", k, re.IGNORECASE):
+        return "JM" + k[2:]
+    if re.fullmatch(r"\d{5,}", k):
+        return "JM" + k
+    return None
+
+
+def _split_jm_keywords(keyword: str) -> list[str]:
+    """输入是一串 JM 号（逗号/空格/顿号等分隔）时返回规范化 JM 列表，否则返回空列表。"""
+    k = (keyword or "").strip()
+    if not k:
+        return []
+    parts = [p for p in re.split(r"[,，、;\s]+", k) if p]
+    if not parts:
+        return []
+    out: list[str] = []
+    for p in parts:
+        m = re.fullmatch(r"(?:jm)?(\d{5,})", p, re.IGNORECASE)
+        if not m:
+            return []
+        out.append("JM" + m.group(1))
+    return out
+
+
+def _normalize_genre(genre: Any) -> list[str]:
+    if isinstance(genre, list):
+        return [str(g).strip() for g in genre if str(g).strip()]
+    if isinstance(genre, str):
+        text = genre.replace("，", ",")
+        return [g.strip() for g in text.split(",") if g.strip()]
+    return []
+
+
+_TAG_TRAD_TO_SIMPLE = str.maketrans(
+    {
+        "純": "纯",
+        "愛": "爱",
+        "學": "学",
+        "處": "处",
+        "強": "强",
+        "製": "制",
+        "髮": "发",
+        "發": "发",
+        "鬥": "斗",
+        "監": "监",
+        "獄": "狱",
+        "變": "变",
+        "戀": "恋",
+        "亂": "乱",
+        "濕": "湿",
+        "陰": "阴",
+        "陽": "阳",
+        "體": "体",
+        "為": "为",
+        "觸": "触",
+        "車": "车",
+        "師": "师",
+        "軍": "军",
+        "務": "务",
+        "異": "异",
+        "樣": "样",
+        "萬": "万",
+        "無": "无",
+        "獨": "独",
+        "彈": "弹",
+        "澤": "泽",
+        "書": "书",
+        "動": "动",
+        "偽": "伪",
+        "漢": "汉",
+        "簡": "简",
+        "華": "华",
+        "廠": "厂",
+        "輕": "轻",
+        "輪": "轮",
+        "鳥": "鸟",
+        "語": "语",
+        "説": "说",
+        "讀": "读",
+        "賣": "卖",
+        "買": "买",
+        "邊": "边",
+        "陣": "阵",
+        "藍": "蓝",
+        "綠": "绿",
+        "羅": "罗",
+        "盡": "尽",
+        "滿": "满",
+        "開": "开",
+        "關": "关",
+        "對": "对",
+        "應": "应",
+        "從": "从",
+        "復": "复",
+        "後": "后",
+        "術": "术",
+        "衛": "卫",
+        "認": "认",
+        "試": "试",
+        "層": "层",
+        "屬": "属",
+        "據": "据",
+        "処": "处",
+        "慾": "欲",
+        "姦": "奸",
+        "孃": "娘",
+        "縁": "缘",
+        "軟": "软",
+        "覺": "觉",
+        "觀": "观",
+        "劍": "剑",
+        "壓": "压",
+        "願": "愿",
+        "頭": "头",
+        "類": "类",
+        "龍": "龙",
+        "鳳": "凤",
+        "聖": "圣",
+        "獎": "奖",
+        "擊": "击",
+        "爭": "争",
+        "惡": "恶",
+        "進": "进",
+        "遠": "远",
+        "運": "运",
+        "満": "满",
+        "懷": "怀",
+        "憂": "忧",
+        "國": "国",
+        "圓": "圆",
+        "錢": "钱",
+        "銀": "银",
+        "鐵": "铁",
+        "針": "针",
+        "釘": "钉",
+        "鎖": "锁",
+        "鏡": "镜",
+        "鐘": "钟",
+        "長": "长",
+        "門": "门",
+        "間": "间",
+        "隊": "队",
+        "風": "风",
+        "飛": "飞",
+        "馬": "马",
+        "騙": "骗",
+        "驗": "验",
+        "麗": "丽",
+        "斷": "断",
+        "猶": "犹",
+        "碼": "码",
+        "頁": "页",
+        "號": "号",
+        "點": "点",
+        "畫": "画",
+        "圖": "图",
+        "戲": "戏",
+        "劇": "剧",
+        "樂": "乐",
+        "禮": "礼",
+        "雜": "杂",
+        "誌": "志",
+        "宮": "宫",
+        "調": "调",
+        "綁": "绑",
+        "綑": "捆",
+        "蘿": "萝",
+        "獸": "兽",
+        "豐": "丰",
+        "當": "当",
+        "裏": "里",
+        "網": "网",
+        "統": "统",
+        "電": "电",
+    }
+)
+
+_TAG_SIMPLE_TO_TRAD_VARIANTS: dict[int, list[int]] = {}
+for _t_ord, _simple_char in _TAG_TRAD_TO_SIMPLE.items():
+    _TAG_SIMPLE_TO_TRAD_VARIANTS.setdefault(ord(_simple_char), []).append(_t_ord)
+
+_KANA_SMALL_TO_LARGE = str.maketrans(
+    {
+        "ぁ": "あ",
+        "ぃ": "い",
+        "ぅ": "う",
+        "ぇ": "え",
+        "ぉ": "お",
+        "っ": "つ",
+        "ゃ": "や",
+        "ゅ": "ゆ",
+        "ょ": "よ",
+        "ゎ": "わ",
+        "ゕ": "か",
+        "ゖ": "け",
+        "ァ": "ア",
+        "ィ": "イ",
+        "ゥ": "ウ",
+        "ェ": "エ",
+        "ォ": "オ",
+        "ッ": "ツ",
+        "ャ": "ヤ",
+        "ュ": "ユ",
+        "ョ": "ヨ",
+        "ヮ": "ワ",
+        "ヵ": "カ",
+        "ヶ": "ケ",
+    }
+)
+
+
+def _traditional_queries(query: Any, max_variants: int = 8) -> list[str]:
+    """把查询词里的简体字转回所有可能的繁体/日文变体，用于源站搜索回退。"""
+    text = str(query or "")
+    positions = [
+        i for i, ch in enumerate(text) if ord(ch) in _TAG_SIMPLE_TO_TRAD_VARIANTS
+    ]
+    if not positions:
+        return []
+    results: list[str] = []
+
+    def rec(idx: int, buf: list[str]) -> None:
+        if len(results) >= max_variants:
+            return
+        if idx == len(positions):
+            q = "".join(buf)
+            if q != text:
+                results.append(q)
+            return
+        i = positions[idx]
+        for t_ord in _TAG_SIMPLE_TO_TRAD_VARIANTS[ord(text[i])]:
+            buf[i] = chr(t_ord)
+            rec(idx + 1, buf)
+            buf[i] = text[i]
+
+    rec(0, list(text))
+    return results
+
+
+def _fetch_source_manga_trad_fallback(
+    source: dict,
+    query: str,
+    max_pages: int,
+) -> list[dict]:
+    """源站搜索：简体搜不到时用繁体形式重试（禁漫等源标题多为繁体）。"""
+    results = _fetch_source_manga(source, "SEARCH", query=query, max_pages=max_pages)
+    if results or _is_eh_label(_source_label(source)):
+        # E站 标题/标签无繁体形态，不做繁体重试
+        return results
+    for trad in _traditional_queries(query):
+        results = _fetch_source_manga(source, "SEARCH", query=trad, max_pages=max_pages)
+        if results:
+            return results
+    return results or []
+
+
+# 常见标签词表：命中后自动切换为严格标签搜索，避免“标题碰词但没有该标签”的作品混进结果。
+_COMMON_TAG_KEYWORDS = (
+    "纯爱",
+    "后宫",
+    "处女",
+    "百合",
+    "伪娘",
+    "扶她",
+    "性转",
+    "人妻",
+    "熟女",
+    "正太",
+    "萝莉",
+    "学生",
+    "jk",
+    "ol",
+    "女仆",
+    "护士",
+    "教师",
+    "老师",
+    "妹妹",
+    "姐姐",
+    "兄妹",
+    "姐弟",
+    "母子",
+    "父女",
+    "女儿",
+    "近亲",
+    "年上",
+    "年下",
+    "师生",
+    "青梅竹马",
+    "天降",
+    "千金",
+    "公主",
+    "女王",
+    "偶像",
+    "魔法少女",
+    "巫女",
+    "修女",
+    "精灵",
+    "人外",
+    "魔物娘",
+    "兽耳",
+    "尾巴",
+    "触手",
+    "吸血鬼",
+    "天使",
+    "恶魔",
+    "妖怪",
+    "兽人",
+    "异世界",
+    "奇幻",
+    "科幻",
+    "校园",
+    "职场",
+    "日常",
+    "治愈",
+    "搞笑",
+    "黑暗",
+    "猎奇",
+    "血腥",
+    "恶堕",
+    "badend",
+    "ntr",
+    "逆ntr",
+    "ntl",
+    "出轨",
+    "背德",
+    "堕落",
+    "强制",
+    "强暴",
+    "强上",
+    "逆强奸",
+    "监禁",
+    "拘束",
+    "捆绑",
+    "调教",
+    "洗脑",
+    "催眠",
+    "常识改变",
+    "露出",
+    "野外",
+    "放尿",
+    "失禁",
+    "自慰",
+    "潮吹",
+    "舔阴",
+    "口交",
+    "深喉",
+    "乳交",
+    "足交",
+    "手交",
+    "素股",
+    "中出",
+    "内射",
+    "外射",
+    "颜射",
+    "胸射",
+    "肛交",
+    "轮奸",
+    "乱交",
+    "群交",
+    "多p",
+    "sm",
+    "性玩具",
+    "玩具",
+    "怀孕",
+    "产卵",
+    "主仆",
+    "支配",
+    "服从",
+    "女攻",
+    "男受",
+    "全彩",
+    "黑白",
+    "单行本",
+    "短篇",
+    "长篇",
+    "连载中",
+    "进行中",
+    "完结",
+    "系列",
+    "webtoon",
+    "韩漫",
+    "日漫",
+    "汉化",
+    "中字",
+    "中文",
+    "无修正",
+    "有修正",
+    "生肉",
+    "熟肉",
+    "dl版",
+    "cg",
+    "动画",
+    "同人志",
+    "商业志",
+    "cg集",
+    "画集",
+    "合集",
+    "番外",
+    "特典",
+    "孕期",
+    "哺乳",
+    "母性",
+    "成人",
+    "r18",
+    "色情",
+)
+
+_TAG_QUERY_LEAD_RE = re.compile(
+    r"^(?:搜索|搜|找|看|想找|想看|找找|求|推荐|来点|来|要|想要|按|带|含有|有|标签)\s*[:：]?\s*"
+)
+_TAG_QUERY_TRAIL_RE = re.compile(
+    r"\s*(?:标签|tag|题材|类型|本子|漫画|作品|番|向|物|类)\s*$"
+)
+
+_ARTIST_QUERY_LEAD_RE = re.compile(
+    r"^(?:画师|画師|漫画家|漫畫家|artist|painter)\s*[:：]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _normalize_tag_query(query: Any) -> str:
+    q = str(query or "").strip().lower().translate(_TAG_TRAD_TO_SIMPLE)
+    q = _TAG_QUERY_LEAD_RE.sub("", q)
+    q = _TAG_QUERY_TRAIL_RE.sub("", q)
+    return q.strip().strip("“”\"'〈〉《》【】[]()（）,.，。:：;；")
+
+
+def _normalize_artist_query(query: Any) -> str:
+    q = str(query or "").strip().translate(_TAG_TRAD_TO_SIMPLE)
+    q = _ARTIST_QUERY_LEAD_RE.sub("", q, count=1)
+    return q.strip().strip("“”\"'〈〉《》【】[]()（）,.，。:：;；")
+
+
+def _strip_artist_prefix(query: Any) -> str | None:
+    q = str(query or "").strip()
+    m = _ARTIST_QUERY_LEAD_RE.match(q)
+    if not m:
+        return None
+    out = q[m.end() :].strip()
+    return out or None
+
+
+def _is_tag_token(token: Any) -> bool:
+    t = str(token or "").strip().lower().translate(_TAG_TRAD_TO_SIMPLE)
+    return t != "" and t in _COMMON_TAG_KEYWORDS
+
+
+def _is_probable_tag_query(query: Any) -> bool:
+    raw = str(query or "").strip()
+    if not raw or len(raw) > 20:
+        return False
+    if re.search(r"标题|漫画名|作品名|作者|画师|漫画家|jm", raw, re.IGNORECASE):
+        return False
+    q = _normalize_tag_query(raw)
+    if not q or len(q) > 12:
+        return False
+    parts = [p for p in re.split(r"[/／、・·|×+\s]+", q) if p]
+    return bool(parts) and all(_is_tag_token(p) for p in parts)
+
+
+def _tag_parts(genres: Any) -> list[str]:
+    parts: list[str] = []
+    for token in _normalize_genre(genres):
+        for part in re.split(r"[/／、・·.,，;；|×\s]+", token):
+            part = part.strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+def _tag_matches(genres: Any, keyword: str) -> bool:
+    q = _normalize_tag_query(keyword)
+    terms = [t for t in re.split(r"[/／、・·|×+\s]+", q) if t]
+    if not terms:
+        return False
+    parts = _tag_parts(genres)
+    translated_parts = [
+        p.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        for p in parts
+    ]
+    for term in terms:
+        t = term.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        if not any(t == pn or t in pn or pn in t for pn in translated_parts):
+            return False
+    return True
+
+
+def _artist_parts(artist: Any) -> list[str]:
+    if isinstance(artist, list):
+        raw_values = [str(a) for a in artist if str(a).strip()]
+    else:
+        text = str(artist or "").replace("，", ",")
+        raw_values = [p.strip() for p in text.split(",") if p.strip()]
+    parts: list[str] = []
+    for raw in raw_values:
+        for part in re.split(r"[/／、・·|×\s]+", raw):
+            part = part.strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+def _artist_matches(artist: Any, query: Any) -> bool:
+    q = _normalize_artist_query(query)
+    terms = [t for t in re.split(r"[/／、・·|×+\s]+", q) if t]
+    if not terms:
+        return False
+    parts = _artist_parts(artist)
+    translated_parts = [
+        p.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        for p in parts
+    ]
+    for term in terms:
+        t = term.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        if not any(t == pn or t in pn or pn in t for pn in translated_parts):
+            return False
+    return True
+
+
+def _is_chinese_manga(genres: list[str]) -> bool:
+    return any(any(token in g for token in _CN_GENRE_TOKENS) for g in genres)
+
+
+def _is_excluded_jm_manga(genres: list[str]) -> bool:
+    return any(any(token in g for token in _EXCLUDED_JM_GENRE_TOKENS) for g in genres)
+
+
+def _normalize_range(value: str) -> str:
+    v = (value or "").strip()
+    for key, aliases in _RANGE_ALIASES.items():
+        if v.lower() in aliases or v.lower() == key:
+            return key
+    return "day"
+
+
+def _trending_filters(source_id: str, range_key: str) -> list[dict]:
+    sel = _RANGE_VALUES.get(range_key, 1)
+    known_ids = set(_KNOWN_SOURCE_IDS.values())
+    if source_id == _KNOWN_SOURCE_IDS.get("拷贝漫画"):
+        return [
+            {"position": 4, "selectState": sel},
+            {"position": 8, "sortState": {"index": 0, "ascending": False}},
+        ]
+    if source_id in known_ids:
+        # 禁漫“今天/这周/本月”与哔咔“过去24小时/7天/30天”的位置相同、值也相同。
+        return [{"position": 2, "selectState": sel}]
+    return []
+
+
+def _fetch_source_manga(
+    source: dict,
+    typ: str,
+    query: str | None = None,
+    filters: list | None = None,
+    max_pages: int = 1,
+) -> list[dict]:
+    page = 1
+    collected: list[dict] = []
+    while True:
+        input_data: dict[str, Any] = {
+            "source": str(source.get("id") or ""),
+            "type": typ,
+            "page": page,
+            "filters": filters or [],
+        }
+        if typ == "SEARCH":
+            q = query or ""
+            if _is_eh_label(_source_label(source)) and any(
+                0x4E00 <= ord(ch) <= 0x9FFF or 0x3400 <= ord(ch) <= 0x4DBF for ch in q
+            ):
+                # E站 用简中翻译库反查英文 tag：先把繁体/标点归一到简中再发给站点
+                q = _normalize_tag_query(q)
+            input_data["query"] = q
+        data = _gql(
+            """mutation FetchSourceManga($input: FetchSourceMangaInput!) {
+  fetchSourceManga(input: $input) {
+    hasNextPage
+    mangas { id title thumbnailUrl artist author genre description meta { key value } }
+  }
+}""",
+            {"input": input_data},
+            timeout=max(40, _request_timeout()),
+        )
+        payload = (data.get("data") or {}).get("fetchSourceManga") or {}
+        mangas = payload.get("mangas") or []
+        if isinstance(mangas, dict):
+            mangas = mangas.get("nodes") or []
+        mangas = list(mangas)
+        collected.extend(mangas)
+        has_next = bool(payload.get("hasNextPage"))
+        if page >= max_pages or not has_next or not mangas:
+            break
+        page += 1
+    return collected
+
+
+def _cached_manga_and_chapters(manga_id: int) -> dict | None:
+    with _cache_lock:
+        cached = _chapter_cache.get(manga_id)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
+        _chapter_cache.pop(manga_id, None)
+    return None
+
+
+def _fetch_manga_card_metadata(manga_id: Any) -> dict:
+    """Read metadata for a card without refreshing the chapter list.
+
+    Args:
+        manga_id: Suwayomi manga ID.
+
+    Returns:
+        Cached or stored manga metadata, or an empty dict for a missing record.
+    """
+    mid = int(manga_id)
+    if cached := _cached_manga_and_chapters(mid):
+        if manga := cached.get("manga"):
+            return manga
+    data = _gql(
+        """query MangaCard($id: Int!) {
+  manga(id: $id) { id title thumbnailUrl author artist genre status description }
+}""",
+        {"id": mid},
+    )
+    manga = (data.get("data") or {}).get("manga")
+    return manga if isinstance(manga, dict) else {}
+
+
+def _fetch_manga_and_chapters(manga_id: Any, use_cache: bool = True) -> dict:
+    mid = int(manga_id)
+    if use_cache and (cached := _cached_manga_and_chapters(mid)) is not None:
+        return cached
+    with _cache_lock:
+        generation = _cache_generation
+    data = _gql(
+        """mutation FetchMangaAndChapters($input: FetchMangaAndChaptersInput!) {
+  fetchMangaAndChapters(input: $input) {
+  manga { id title thumbnailUrl author artist genre status description meta { key value } }
+    chapters { id name sourceOrder chapterNumber scanlator pageCount }
+  }
+}""",
+        {
+            "input": {
+                "id": mid,
+                "fetchManga": True,
+                "fetchChapters": True,
+            }
+        },
+        timeout=max(90, _request_timeout()),
+    )
+    payload = (data.get("data") or {}).get("fetchMangaAndChapters")
+    if not isinstance(payload, dict):
+        raise RuntimeError("Suwayomi 没有返回漫画章节数据。")
+    result = {
+        "manga": payload.get("manga") or {},
+        "chapters": payload.get("chapters") or [],
+    }
+    manga = result["manga"]
+    if manga and not manga.get("genre"):
+        manga["genre"] = []
+    pages = _eh_pages(manga)
+    if pages is not None:
+        if not manga.get("meta"):
+            manga["meta"] = [{"key": "pageCount", "value": str(pages)}]
+        _eh_ensure_page_meta(mid, pages)
+    with _cache_lock:
+        if generation == _cache_generation:
+            _chapter_cache.pop(mid, None)
+            _chapter_cache[mid] = (time.monotonic() + _CHAPTER_CACHE_TTL, result)
+            while len(_chapter_cache) > 120:
+                _chapter_cache.pop(next(iter(_chapter_cache)))
+    return result
+
+
+def _fetch_chapter_pages(chapter_id: Any, timeout: float | None = None) -> list[str]:
+    data = _gql(
+        """mutation FetchChapterPages($input: FetchChapterPagesInput!) {
+  fetchChapterPages(input: $input) { pages }
+}""",
+        {"input": {"chapterId": int(chapter_id)}},
+        timeout=timeout or max(50, _request_timeout()),
+    )
+    return (data.get("data") or {}).get("fetchChapterPages", {}).get("pages") or []
+
+
+def _enqueue_chapter_download(chapter_id: Any, timeout: float) -> None:
+    _gql(
+        """mutation Enqueue($input: EnqueueChapterDownloadInput!) {
+  enqueueChapterDownload(input: $input) { clientMutationId }
+}""",
+        {"input": {"id": int(chapter_id)}},
+        timeout=timeout,
+    )
+
+
+def _start_downloader(timeout: float) -> None:
+    try:
+        _gql(
+            """mutation StartDownloader($input: StartDownloaderInput!) {
+  startDownloader(input: $input) { clientMutationId }
+}""",
+            {"input": {}},
+            timeout=timeout,
+        )
+    except Exception:
+        # 下载器可能在服务端继续执行，超时不代表失败，交给轮询判断。
+        pass
+
+
+def _ensure_chapter_pages(chapter_id: Any, max_wait: int = 180) -> list[str]:
+    if max_wait <= 0:
+        return []
+    deadline = time.monotonic() + max_wait
+    pages = _fetch_chapter_pages(chapter_id, timeout=min(40, max_wait))
+    if pages:
+        return pages
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
+    try:
+        _enqueue_chapter_download(chapter_id, timeout=min(30, remaining))
+    except Exception as exc:
+        logger.warning("Suwayomi enqueue for chapter %s failed: %s", chapter_id, exc)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
+    _start_downloader(timeout=min(10, remaining))
+
+    delay = 1.0
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(delay, remaining))
+        if (remaining := deadline - time.monotonic()) <= 0:
+            break
+        pages = _fetch_chapter_pages(chapter_id, timeout=min(20, remaining))
+        if pages:
+            return pages
+        delay = min(delay * 2, 5)
+    return []
+
+
+def _chapter_pref_score(chapter: dict) -> int:
+    text = " ".join(
+        str(chapter.get(k) or "") for k in ("name", "scanlator", "realUrl", "url")
+    )
+    score = 0
+    if "熟肉" in text:
+        score += 4
+    if "禁漫漢化組" in text or "禁漫汉化组" in text:
+        score += 3
+    if any(tok in text for tok in ("中文", "汉化", "漢化", "翻譯", "翻译")):
+        score += 2
+    if any(tok in text for tok in ("简体", "簡體", "繁体", "繁體")):
+        score += 1
+    return score
+
+
+def _chapter_sort_key(chapter: dict, index: int) -> tuple:
+    so = chapter.get("sourceOrder")
+    if so is None:
+        so = index + 1
+    try:
+        so = float(so)
+    except (TypeError, ValueError):
+        so = index + 1
+    cn = chapter.get("chapterNumber")
+    try:
+        cn = float(cn)
+    except (TypeError, ValueError):
+        cn = float("inf")
+    return (cn, so)
+
+
+def _pick_first_chapter(chapters: list[dict]) -> dict:
+    if not chapters:
+        raise RuntimeError("该漫画没有可用章节")
+    ordered = sorted(enumerate(chapters), key=lambda t: _chapter_sort_key(t[1], t[0]))
+    first = ordered[0][1]
+    first_num = first.get("chapterNumber")
+    if first_num is not None and first_num not in (-1, -1.0):
+        group = [c for _, c in ordered if c.get("chapterNumber") == first_num]
+    else:
+        first_order = first.get("sourceOrder")
+        group = [c for _, c in ordered if c.get("sourceOrder") == first_order]
+        if not group:
+            group = [first]
+    if first_num is not None and first_num not in (None, -1, -1.0):
+        group = [c for _, c in ordered if c.get("chapterNumber") == first_num]
+    best = min(
+        group,
+        key=lambda c: (
+            -_chapter_pref_score(c),
+            c.get("sourceOrder") is None,
+            c.get("sourceOrder") or 0,
+        ),
+    )
+    return best
+
+
+def _chapter_label(chapter: dict, index: int) -> str:
+    num = chapter.get("chapterNumber")
+    if num is not None and str(num).strip() not in ("", "-1", "-1.0"):
+        try:
+            fnum = float(num)
+            if fnum == int(fnum):
+                num = int(fnum)
+            else:
+                num = fnum
+        except (TypeError, ValueError):
+            pass
+        return f"第{num}话"
+    return f"第{index + 1}话"
+
+
+def _sanitize_filename(name: str, max_len: int = 80) -> str:
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or "").strip(" .")
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        clean = "漫画"
+    return clean[:max_len].rstrip(" .")
+
+
+def _build_pdf(page_paths: list[Path], out_path: Path) -> None:
+    images = []
+    for p in page_paths:
+        im = PILImage.open(p)
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        images.append(im)
+    if not images:
+        raise RuntimeError("没有可写入 PDF 的页面")
+    images[0].save(
+        out_path,
+        "PDF",
+        save_all=True,
+        append_images=images[1:],
+        resolution=100.0,
+    )
+    for im in images:
+        im.close()
+
+
+def _build_zip(page_paths: list[Path], out_path: Path) -> None:
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in page_paths:
+            zf.write(p, p.name)
+
+
+def _find_extension(data: bytes, fallback: str = "jpg") -> str:
+    if data[:4] == b"\x89PNG":
+        return "png"
+    if data[:2] == b"\xff\xd8":
+        return "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    return fallback
+
+
+def _download_pages(page_paths: list[str], dest_dir: Path) -> list[Path]:
+    """并发拉取章节页面（默认 4 线程），保持返回顺序与传入一致。"""
+    concurrency = max(1, int(_cfg("download_concurrency", 4) or 4))
+    base_url = f"{_suwayomi_url()}/"
+
+    def fetch_one(item: tuple[int, str]) -> Path:
+        idx, path = item
+        url = urllib.parse.urljoin(base_url, path.lstrip("/"))
+        data = _http_bytes(url, timeout=max(60, _request_timeout()))
+        ext = _find_extension(data)
+        out = dest_dir / f"{idx:04d}.{ext}"
+        out.write_bytes(data)
+        return out
+
+    if concurrency <= 1 or len(page_paths) <= 1:
+        return [fetch_one(t) for t in enumerate(page_paths, 1)]
+    workers = min(concurrency, max(1, len(page_paths)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fetch_one, enumerate(page_paths, 1)))
+
+
+def _event_from_context(context: Any) -> Any | None:
+    try:
+        agent_ctx = getattr(context, "context", None)
+        event = getattr(agent_ctx, "event", None) if agent_ctx else None
+        if event is None and agent_ctx is not None:
+            event = getattr(getattr(agent_ctx, "context", None), "event", None)
+        if event is None and agent_ctx is not None:
+            extra = getattr(agent_ctx, "extra", None) or {}
+            if isinstance(extra, dict):
+                event = extra.get("event")
+        return event
+    except Exception:
+        return None
+
+
+def _session_umo(event: Any) -> str:
+    if event is None:
+        return ""
+    try:
+        umo = getattr(event, "unified_msg_origin", "") or ""
+        if ":" in umo:
+            return umo
+    except Exception:
+        pass
+    try:
+        sid = event.get_session_id()
+        if sid:
+            return str(sid)
+    except Exception:
+        pass
+    return ""
+
+
+def _remember_search_results(session: str, results: list) -> None:
+    if session:
+        _recent_search_results[session] = [dict(r) for r in results]
+        while len(_recent_search_results) > 8:
+            _recent_search_results.pop(next(iter(_recent_search_results)))
+
+
+def _remember_library_nodes(session: str, nodes: list) -> None:
+    """把书架 list/random 展示的漫画写入最近候选，让 suwayomi_download/read 能用 search_index 解析。"""
+    if not session:
+        return
+    rows = []
+    for nd in nodes:
+        rows.append(
+            {
+                "id": nd.get("id"),
+                "title": nd.get("title") or "",
+                "source_label": _source_label(nd.get("source") or {}),
+                "thumbnailUrl": nd.get("thumbnailUrl") or "",
+                "author": nd.get("author") or "",
+                "artist": nd.get("artist") or "",
+                "genre": nd.get("genre") or [],
+                "description": nd.get("description") or "",
+                "meta": nd.get("meta") or [],
+            }
+        )
+    _remember_search_results(session, rows)
+
+
+def _resolve_search_result(session: str, index: Any) -> dict | None:
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return None
+    stored = _recent_search_results.get(session or "")
+    if not stored or idx < 1 or idx > len(stored):
+        return None
+    return stored[idx - 1]
+
+
+def _set_in_library(manga_id: Any, in_library: bool) -> bool:
+    """把漫画加入/移出 Suwayomi 书架。"""
+    data = _gql(
+        "mutation UpdateManga($input: UpdateMangaInput!) "
+        "{ updateManga(input: $input) { manga { id inLibrary } } }",
+        {"input": {"id": int(manga_id), "patch": {"inLibrary": in_library}}},
+    )
+    res = (data.get("data") or {}).get("updateManga") or {}
+    manga = res.get("manga") or {}
+    return manga.get("id") is not None
+
+
+def _resolve_manga_ids(works: str, session: str, allow_id: bool = False) -> list:
+    """把作品标识（候选编号/数字ID）解析成 manga_id 列表，支持批量。
+    allow_id=False 时纯数字只认候选编号，解析不到不兜底成作品 ID。"""
+    ids: list = []
+    seen: set = set()
+    for part in re.split(r"[,，、\s]+", (works or "").strip()):
+        if not part:
+            continue
+        mid = None
+        m = re.fullmatch(r"第?(\d+)条?", part)
+        if m:
+            r = _resolve_search_result(session, int(m.group(1)))
+            if r:
+                mid = r.get("id")
+            else:
+                n = int(m.group(1))
+                if not allow_id or n <= 50:
+                    continue  # 候选编号解析不到，不兜底成作品 ID
+        if mid is None:
+            m = re.fullmatch(r"(\d+)", part)
+            if m:
+                mid = int(m.group(1))
+        if mid is None:
+            continue
+        if mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
+    return ids
+
+
+def _fetch_library_mangas(max_items: int = 500) -> list[dict]:
+    data = _gql(
+        f"query {{ mangas(condition: {{ inLibrary: true }}, first: {max_items:d}) "
+        "{ nodes { id title thumbnailUrl author artist genre description "
+        "meta { key value } source { displayName } chapters { totalCount } } totalCount } }",
+    )
+    mangas = (data.get("data") or {}).get("mangas") or {}
+    return mangas.get("nodes") or []
+
+
+def _clean_description_multiline(
+    text: Any, max_chars: int = _SYNOPSIS_MAX_CHARS
+) -> str:
+    """清洗简介但保留换行（用于卡片简介多行展示）。"""
+    if not text or max_chars <= 0:
+        return ""
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", str(text))
+    cleaned = _BLOCK_TAG_RE.sub("\n", cleaned)
+    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n\s*\n+", "\n\n", cleaned).strip()
+    if _PLACEHOLDER_DESC_RE.match(cleaned):
+        return ""
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip() + "…"
+    return cleaned
+
+
+def _library_meta(manga: dict, include_creator: bool = False) -> str:
+    parts = [f"ID {manga.get('id')}"]
+    chapter_count = (manga.get("chapters") or {}).get("totalCount")
+    source = (manga.get("source") or {}).get("displayName") or ""
+    if _is_eh_label(source):
+        pages = _eh_pages(manga)
+        parts.append(f"{pages} 页" if pages is not None else "页数未知")
+    else:
+        parts.append(f"{chapter_count} 话" if chapter_count is not None else "章节未知")
+    if include_creator:
+        parts.extend(
+            part for part in (str(manga.get("author") or "").strip(), source) if part
+        )
+    return " · ".join(parts)
+
+
+def _list_library_mangas(show: int = 20, nodes: list | None = None) -> str:
+    """列出 Suwayomi 书架里的漫画（默认只显示前 20 部，避免刷屏）。"""
+    if nodes is None:
+        nodes = _fetch_library_mangas()
+    if not nodes:
+        return "书架是空的，还没有收藏任何漫画。"
+    total = len(nodes)
+    shown = nodes[: max(1, int(show or 20))]
+    lines = [f"书架共 {total} 部漫画（前 {len(shown)} 部）："]
+    for i, nd in enumerate(shown, 1):
+        lines.append(f"{i}. {nd.get('title') or '未命名漫画'}（id={nd.get('id')}）")
+    if total > len(shown):
+        lines.append(
+            f"…共 {total} 部。需要更多请说“换一批/再看更多”，"
+            "或说“随机抽一部/帮我从书架挑一部”让我随机抽。"
+        )
+    return "\n".join(lines)
+
+
+def _random_library_mangas(picked: list[dict], total: int) -> str:
+    lines = [f"从书架 {total} 部漫画里随机抽了 {len(picked)} 部："]
+    for i, manga in enumerate(picked, 1):
+        lines.append(
+            f"{i}. {manga.get('title') or '未命名漫画'}（id={manga.get('id')}）"
+        )
+    lines.append("想看哪部直接说“看第N部”或“下载第N部”。")
+    return "\n".join(lines)
+
+
+async def _send_library_card(
+    session: str,
+    nodes: list[dict],
+    summary: str,
+    heading: str,
+    *,
+    show_creator: bool = False,
+) -> bool:
+    rows = [
+        {
+            **manga,
+            "index": index,
+            "detail": _library_meta(manga, include_creator=show_creator),
+            "tags": _normalize_genre(manga.get("genre")),
+        }
+        for index, manga in enumerate(nodes, 1)
+    ]
+    return await _send_collection_cards(
+        session,
+        "书架",
+        heading,
+        summary,
+        rows,
+        footer="回复作品编号，查看章节或开始阅读",
+    )
+
+
+def _apply_cached_search_metadata(results: list[dict]) -> None:
+    for result in results:
+        if not (manga_id := str(result.get("id") or "")).isdecimal():
+            continue
+        if (payload := _cached_manga_and_chapters(int(manga_id))) is not None:
+            result["chapter_count"] = len(payload["chapters"])
+            _merge_manga_meta(result, payload["manga"])
+
+
+async def _fetch_thumbnail(result: dict) -> Path | None:
+    thumb = (result.get("thumbnailUrl") or result.get("thumbnail_url") or "").strip()
+    if not thumb:
+        return None
+    url = urllib.parse.urljoin(f"{_suwayomi_url()}/", thumb.lstrip("/"))
+    dest = _data_dir() / "thumbs" / f"{uuid4().hex}.img"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        worker = asyncio.create_task(asyncio.to_thread(_http_download, url, dest))
+        await asyncio.shield(worker)
+        return dest
+    except asyncio.CancelledError:
+        # The thread can finish writing after the caller has been cancelled.
+        def discard_thumbnail(task: asyncio.Task) -> None:
+            if not task.cancelled():
+                task.exception()
+            _cleanup_paths([dest])
+
+        worker.add_done_callback(discard_thumbnail)
+        raise
+    except Exception as exc:
+        logger.warning("suwayomi: thumbnail fetch failed: %s", exc)
+        _cleanup_paths([dest])
+        return None
+
+
+def _cover_bytes(result: dict) -> bytes | None:
+    thumb = str(result.get("thumbnailUrl") or result.get("thumbnail_url") or "").strip()
+    if not thumb:
+        return None
+    url = urllib.parse.urljoin(f"{_suwayomi_url()}/", thumb.lstrip("/"))
+    try:
+        return _http_bytes(url, timeout=max(20, _request_timeout()))
+    except Exception as exc:
+        logger.warning("Suwayomi cover download failed: %s", exc)
+        return None
+
+
+def _merge_manga_meta(manga: dict, payload_manga: dict) -> None:
+    for key in (
+        "title",
+        "thumbnailUrl",
+        "thumbnail_url",
+        "author",
+        "artist",
+        "status",
+        "description",
+    ):
+        if not manga.get(key) and payload_manga.get(key):
+            manga[key] = payload_manga[key]
+    if not manga.get("meta") and payload_manga.get("meta"):
+        manga["meta"] = payload_manga["meta"]
+    if not manga.get("genre") and payload_manga.get("genre"):
+        manga["genre"] = payload_manga["genre"]
+
+
+async def _send_drawn_cards(
+    session: str, renderer: Callable[..., list[bytes]], *args: Any, **options: Any
+) -> bool:
+    ctx = _plugin_context
+    if not ctx or not session:
+        return False
+    try:
+        images = await asyncio.to_thread(
+            renderer,
+            *args,
+            background=_badge_color(),
+            number_color=_badge_text_color(),
+            **options,
+        )
+        if not images:
+            return False
+        result = MessageEventResult()
+        result.chain = [Image.fromBytes(image) for image in images]
+        return await ctx.send_message(session, result) is not False
+    except Exception as exc:
+        logger.warning("Suwayomi local card rendering or delivery failed: %s", exc)
+        return False
+
+
+async def _send_collection_cards(
+    session: str,
+    section: str,
+    heading: str,
+    summary: str,
+    rows: list[dict],
+    *,
+    footer: str = "",
+) -> bool:
+    if not _plugin_context or not session or not rows:
+        return False
+
+    slots = asyncio.Semaphore(4)
+
+    async def load_cover(row: dict) -> dict:
+        if not (row.get("thumbnailUrl") or row.get("thumbnail_url")):
+            return row
+        async with slots:
+            return {**row, "cover": await asyncio.to_thread(_cover_bytes, row)}
+
+    page_count = (len(rows) + WORKS_PER_CARD - 1) // WORKS_PER_CARD
+    rows_per_message = 3 * WORKS_PER_CARD
+    for offset in range(0, len(rows), rows_per_message):
+        entries = await asyncio.gather(
+            *(load_cover(row) for row in rows[offset : offset + rows_per_message])
+        )
+        if not await _send_drawn_cards(
+            session,
+            render_collection_cards,
+            section,
+            heading,
+            summary,
+            entries,
+            footer=footer,
+            first_page=offset // WORKS_PER_CARD + 1,
+            page_count=page_count,
+        ):
+            return False
+    return True
+
+
+async def _send_subscription_notice(
+    session: str,
+    heading: str,
+    summary: str,
+    manga: dict,
+    chapters: tuple[str, ...] = (),
+) -> bool:
+    if not _plugin_context or not session:
+        return False
+    details = [
+        manga.get("source_label"),
+        manga.get("author") or manga.get("artist"),
+        f"ID {manga['id']}" if manga.get("id") else None,
+    ]
+    item = {
+        "title": manga.get("title"),
+        "detail": " · ".join(str(value) for value in details if value),
+        "status": _status_text(str(manga.get("status") or "UNKNOWN")),
+        "tags": _normalize_genre(manga.get("genre")),
+        "synopsis": _clean_description_multiline(manga.get("description")),
+        "cover": await asyncio.to_thread(_cover_bytes, manga),
+    }
+    return await _send_drawn_cards(
+        session, render_subscription_notice, heading, summary, item, chapters
+    )
+
+
+def _is_eh_label(label: Any) -> bool:
+    """E-Hentai/ExHentai 按页建模（页=章），卡片里的计数应显示为“页数”。"""
+    text = str(label or "")
+    return (
+        text in ("E-Hentai", "ExHentai")
+        or text.startswith("E-Hentai (")
+        or text.startswith("ExHentai (")
+    )
+
+
+_eh_page_meta_done: set = set()
+
+
+def _eh_pages(result: dict) -> int | None:
+    """E站 页数：优先取 Suwayomi manga meta 的 pageCount（全局数值），其次详情描述首行。"""
+    meta = result.get("meta")
+    if isinstance(meta, list):
+        for kv in meta:
+            if isinstance(kv, dict) and str(kv.get("key") or "") == "pageCount":
+                try:
+                    return int(str(kv.get("value")))
+                except (TypeError, ValueError):
+                    pass
+    desc = str(result.get("description") or "")
+    m = re.search(r"页数/长度：\s*(\d+)", desc)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _eh_ensure_page_meta(manga_id: Any, pages: int) -> None:
+    """把 E站 页数写入 Suwayomi manga meta（key=pageCount），作为全局数值供所有卡片读取。"""
+    try:
+        mid = int(manga_id)
+    except (TypeError, ValueError):
+        return
+    if mid <= 0 or mid in _eh_page_meta_done:
+        return
+    try:
+        _gql(
+            """mutation SetMangaMeta($input: SetMangaMetaInput!) {
+  setMangaMeta(input: $input) { clientMutationId }
+}""",
+            {
+                "input": {
+                    "meta": {"mangaId": mid, "key": "pageCount", "value": str(pages)}
+                }
+            },
+            timeout=max(30, _request_timeout()),
+        )
+        _eh_page_meta_done.add(mid)
+    except Exception as exc:
+        logger.warning("suwayomi: set pageCount meta for manga %s failed: %s", mid, exc)
+
+
+def _eh_language_ok(genres: list) -> bool:
+    """E-Hentai 中文口径：language:chinese（含其翻译形式），translated 一并包含。"""
+    for g in genres:
+        gs = str(g)
+        if (
+            gs == "language:chinese"
+            or gs.startswith("language:chinese")
+            or "语言:中文" in gs
+        ):
+            return True
+    return False
+
+
+def _eh_genre_artist_matches(genre: Any, query: Any) -> bool:
+    """E站 画师可能只以 artist: 标签存在（英文原文或翻译后中文名）。"""
+    q = _normalize_artist_query(query)
+    if not q:
+        return False
+    for g in _normalize_genre(genre):
+        gs = str(g)
+        if not gs.startswith("artist:"):
+            continue
+        value = gs.split(":", 1)[1]
+        vn = (
+            value.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        )
+        qn = q.lower().translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+        if qn == vn or qn in vn or vn in qn:
+            return True
+    return False
+
+
+def _manga_meta(result: dict, source_note: str = "") -> str:
+    meta: list[str] = []
+    if result.get("jm"):
+        meta.append(f"JM号：{result['jm']}")
+    cc = result.get("chapter_count")
+    if _is_eh_label(result.get("source_label")):
+        p = _eh_pages(result)
+        if p is None:
+            chapters = result.get("chapters")
+            if chapters and len(chapters) > 1:
+                p = len(chapters)
+            elif cc is not None and cc and cc > 1:
+                p = cc
+        meta.append(f"页数：{p if p is not None else '未知'}")
+    else:
+        if cc is not None:
+            meta.append(f"章节：{cc}")
+        else:
+            chapters = result.get("chapters")
+            meta.append(f"章节：{len(chapters) if chapters else '未知'}")
+    if result.get("author"):
+        meta.append(f"作者：{result['author']}")
+    if result.get("artist"):
+        meta.append(f"画师：{result['artist']}")
+    tags = _normalize_genre(result.get("genre"))
+    if tags:
+        meta.append("标签：" + "、".join(str(t) for t in tags[:12]))
+    source_text = result.get("source_label") or "未知源"
+    if source_note:
+        source_text += source_note
+    elif (result.get("source_label") or "") == "禁漫天堂":
+        is_cn = bool(
+            result.get("cn") or _is_chinese_manga(_normalize_genre(result.get("genre")))
+        )
+        if not is_cn:
+            source_text += "（未汉化）"
+    meta.append(f"来源：{source_text}")
+    return " ｜ ".join(meta)
+
+
+def _format_search_line(index: int, result: dict, source_note: str = "") -> str:
+    head = f"{index}. {result.get('title') or '未命名漫画'}"
+    return head + "\n" + "   " + _manga_meta(result, source_note)
+
+
+async def _send_search_message(
+    session: str, groups: list[dict], subtitle: str = ""
+) -> None:
+    ctx = _plugin_context
+    if not ctx or not session:
+        return
+    entries = [(group, result) for group in groups for result in group["results"]]
+    if not entries:
+        return
+    _remember_search_results(session, [result for _, result in entries])
+    cover_slots = asyncio.Semaphore(4)
+
+    if _cfg_bool("result_cards_enabled", False):
+
+        async def card_row(group: dict, result: dict) -> dict:
+            async with cover_slots:
+                cover = await asyncio.to_thread(_cover_bytes, result)
+            source = str(result.get("source_label") or "未知源")
+            if source_note := group.get("source_note"):
+                source += source_note
+            elif source == "禁漫天堂" and not (
+                result.get("cn")
+                or _is_chinese_manga(_normalize_genre(result.get("genre")))
+            ):
+                source += "（未汉化）"
+            count = result.get("chapter_count")
+            if _is_eh_label(result.get("source_label")):
+                pages = _eh_pages(result)
+                count_label = f"{pages} 页" if pages is not None else ""
+            else:
+                count_label = f"{count} 话" if count is not None else ""
+            return {
+                **result,
+                "source_label": source,
+                "tags": _normalize_genre(result.get("genre")),
+                "count_label": count_label,
+                "cover": cover,
+            }
+
+        rows = await asyncio.gather(
+            *(card_row(group, result) for group, result in entries)
+        )
+        heading = subtitle or groups[0].get("header") or "漫画"
+        if await _send_drawn_cards(session, render_search_cards, heading, rows):
+            return
+
+    paths: list[Path] = []
+
+    async def load_thumbnail(result: dict) -> Path | None:
+        async with cover_slots:
+            path = await _fetch_thumbnail(result)
+            if path is not None:
+                paths.append(path)
+            return path
+
+    try:
+        thumbnails = iter(
+            await asyncio.gather(*(load_thumbnail(result) for _, result in entries))
+        )
+        chain = []
+        index = 0
+        for group in groups:
+            if header := group.get("header"):
+                chain.append(Plain(header))
+            for result in group["results"]:
+                index += 1
+                chain.append(
+                    Plain(
+                        _format_search_line(index, result, group.get("source_note", ""))
+                    )
+                )
+                if thumb := next(thumbnails):
+                    chain.append(Image.fromFileSystem(str(thumb)))
+        message = MessageEventResult()
+        message.chain = chain
+        await ctx.send_message(session, message)
+    finally:
+        _cleanup_paths(paths)
+
+
+def _normalize_search_type(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    aliases = {
+        "auto": "auto",
+        "title": "title",
+        "标题": "title",
+        "漫画名": "title",
+        "作品名": "title",
+        "名字": "title",
+        "名称": "title",
+        "tag": "tag",
+        "标签": "tag",
+        "author": "author",
+        "作者": "author",
+        "artist": "artist",
+        "画师": "artist",
+        "漫画家": "artist",
+        "jm": "jm",
+        "禁漫": "jm",
+        "禁漫号": "jm",
+    }
+    return aliases.get(v, "auto")
+
+
+def _result_identity(result: dict) -> str:
+    return f"{result.get('source_id') or ''}:{result.get('id') or ''}"
+
+
+def _load_tag_search_state() -> tuple[dict, set]:
+    state = _read_state()
+    pools = state.get("tag_pools")
+    if not isinstance(pools, dict):
+        pools = {}
+    seen_raw = state.get("seen_ids")
+    if isinstance(seen_raw, list):
+        seen = {str(s) for s in seen_raw if str(s)}
+    else:
+        seen = set()
+    return pools, seen
+
+
+def _save_tag_search_state(pools: dict, seen: set) -> None:
+    ordered = sorted(seen)
+    cap = _seen_ids_max()
+    if len(ordered) > cap:
+        ordered = ordered[-cap:]
+    _write_state({"tag_pools": pools, "seen_ids": ordered})
+
+
+def _canonical_tag_pool_source(source_name: str) -> str:
+    if not source_name or source_name == "全局":
+        return "全局"
+    source = _find_source(source_name)
+    if source:
+        return _source_label(source)
+    return (source_name or "").strip() or "全局"
+
+
+def _tag_pool_key(source_name: str, query: str) -> str:
+    return f"{_canonical_tag_pool_source(source_name)}/{_normalize_tag_query(query)}"
+
+
+def _build_tag_pool_candidates(
+    query: str, source_name: str
+) -> tuple[list[dict], list[str]]:
+    if source_name and source_name != "全局":
+        source = _find_source(source_name)
+        if not source:
+            raise RuntimeError(
+                f"找不到漫画源“{source_name}”，可先调用 suwayomi_sources 查看可用源。"
+            )
+        sources = [source]
+    else:
+        sources = _source_order()
+    collected: list[dict] = []
+    learned: set[str] = set()
+    for source in sources:
+        try:
+            results = _fetch_source_manga_trad_fallback(source, query, _TAG_POOL_PAGES)
+        except Exception as exc:
+            logger.warning(
+                "suwayomi: tag pool source %s failed: %s", source.get("id"), exc
+            )
+            continue
+        results = [r for r in results if _tag_matches(r.get("genre"), query)]
+        label = _source_label(source)
+        if label == "禁漫天堂":
+            results = [
+                r
+                for r in results
+                if not _is_excluded_jm_manga(_normalize_genre(r.get("genre")))
+            ]
+        for r in results:
+            r["source_id"] = str(source.get("id") or "")
+            r["source_label"] = label
+            r["cn"] = bool(
+                r.get("cn") or _is_chinese_manga(_normalize_genre(r.get("genre")))
+            )
+        collected.extend(results)
+        for r in results:
+            for part in _tag_parts(r.get("genre")):
+                learned.add(part.lower().translate(_TAG_TRAD_TO_SIMPLE))
+    if not collected:
+        return [], sorted(learned)
+    random.shuffle(collected)
+    collected.sort(key=lambda r: 0 if r.get("cn") else 1)
+    dedup: dict[str, dict] = {}
+    order: list[str] = []
+    for r in collected:
+        ident = _result_identity(r)
+        if ident not in dedup:
+            dedup[ident] = r
+            order.append(ident)
+    return [dedup[i] for i in order], sorted(learned)
+
+
+def _take_tag_batch(
+    query: str, source_name: str, limit: int
+) -> tuple[list[dict], dict]:
+    key = _tag_pool_key(source_name, query)
+    with _search_state_lock:
+        pools, seen = _load_tag_search_state()
+        pool = pools.get(key)
+    is_new = pool is None
+    if is_new:
+        candidates, learned = _build_tag_pool_candidates(query, source_name)
+        with _search_state_lock:
+            pools, seen = _load_tag_search_state()
+            pool = pools.get(key)
+            if pool is None:
+                pool = {
+                    "source": _canonical_tag_pool_source(source_name),
+                    "keyword": (query or "").strip(),
+                    "all": candidates,
+                    "cursor": 0,
+                    "learned_tags": learned,
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                }
+                pools[key] = pool
+                while len(pools) > _TAG_POOL_MAX:
+                    pools.pop(next(iter(pools)))
+                _save_tag_search_state(pools, seen)
+                is_new = True
+            else:
+                is_new = False
+    all_items = pool.get("all") or []
+    cursor = int(pool.get("cursor") or 0)
+    selected: list[dict] = []
+    i = cursor
+    while i < len(all_items) and len(selected) < limit:
+        item = all_items[i]
+        i += 1
+        if _result_identity(item) in seen:
+            continue
+        selected.append(dict(item))
+    exhausted = i >= len(all_items)
+    if not selected:
+        with _search_state_lock:
+            pools, seen = _load_tag_search_state()
+            current = pools.get(key)
+            if current is not None:
+                current["cursor"] = i
+                current["updated_at"] = time.time()
+                _save_tag_search_state(pools, seen)
+        if exhausted:
+            raise RuntimeError(
+                f"标签「{query}」的候选已翻完一轮，可换一个关键词或更换漫画源。"
+            )
+        raise RuntimeError(f"没有找到带标签「{query}」的漫画。")
+    with _search_state_lock:
+        pools, seen = _load_tag_search_state()
+        current = pools.get(key)
+        if current is not None:
+            current["cursor"] = i
+            current["updated_at"] = time.time()
+            pools.pop(key, None)
+            pools[key] = current
+        for r in selected:
+            seen.add(_result_identity(r))
+        _save_tag_search_state(pools, seen)
+    return selected, {
+        "kind": "tag",
+        "label": query,
+        "is_new": is_new,
+        "exhausted": exhausted,
+    }
+
+
+def _load_artist_search_state() -> tuple[dict, dict]:
+    state = _read_state()
+    pools = state.get("artist_pools")
+    if not isinstance(pools, dict):
+        pools = {}
+    seen_by_pool: dict[str, set] = {}
+    seen_raw = state.get("artist_seen_ids")
+    if isinstance(seen_raw, dict):
+        for key, raw_ids in seen_raw.items():
+            if key not in pools:
+                continue
+            if isinstance(raw_ids, (list, tuple, set)):
+                values = {str(s) for s in raw_ids if str(s)}
+                if values:
+                    seen_by_pool[str(key)] = values
+    return pools, seen_by_pool
+
+
+def _save_artist_search_state(pools: dict, seen_by_pool: dict) -> None:
+    serialized: dict[str, list[str]] = {}
+    cap = _seen_ids_max()
+    for key in pools:
+        values = seen_by_pool.get(key, set())
+        ordered = sorted(str(v) for v in values if str(v))
+        if len(ordered) > cap:
+            ordered = ordered[-cap:]
+        serialized[key] = ordered
+    _write_state({"artist_pools": pools, "artist_seen_ids": serialized})
+
+
+def _artist_pool_key(source_name: str, query: str) -> str:
+    return f"{_canonical_tag_pool_source(source_name)}/{_normalize_artist_query(query)}"
+
+
+def _build_artist_pool_candidates(query: str, source_name: str) -> list[dict]:
+    if source_name and source_name != "全局":
+        source = _find_source(source_name)
+        if not source:
+            raise RuntimeError(
+                f"找不到漫画源“{source_name}”，可先调用 suwayomi_sources 查看可用源。"
+            )
+        sources = [source]
+    else:
+        sources = _source_order()
+    collected: list[dict] = []
+    for source in sources:
+        try:
+            results = _fetch_source_manga_trad_fallback(
+                source, query, _ARTIST_POOL_PAGES
+            )
+        except Exception as exc:
+            logger.warning(
+                "suwayomi: artist pool source %s failed: %s", source.get("id"), exc
+            )
+            continue
+        label = _source_label(source)
+        results = [
+            r
+            for r in results
+            if _artist_matches(r.get("artist") or r.get("author"), query)
+            or _eh_genre_artist_matches(r.get("genre"), query)
+        ]
+        if _is_eh_label(label):
+            # E站 没有“汉化”标记，按 language:chinese 判断中文作品（translated 一并包含）
+            results = [
+                r for r in results if _eh_language_ok(_normalize_genre(r.get("genre")))
+            ]
+        else:
+            results = [
+                r
+                for r in results
+                if _is_chinese_manga(_normalize_genre(r.get("genre")))
+            ]
+        if label == "禁漫天堂":
+            results = [
+                r
+                for r in results
+                if not _is_excluded_jm_manga(_normalize_genre(r.get("genre")))
+            ]
+        for r in results:
+            r["source_id"] = str(source.get("id") or "")
+            r["source_label"] = label
+            r["cn"] = True
+        collected.extend(results)
+    if not collected:
+        return []
+    dedup: dict[str, dict] = {}
+    order: list[str] = []
+    for r in collected:
+        ident = _result_identity(r)
+        if ident not in dedup:
+            dedup[ident] = r
+            order.append(ident)
+    return [dedup[i] for i in order]
+
+
+def _take_artist_batch(
+    query: str, source_name: str, limit: int
+) -> tuple[list[dict], dict]:
+    query = _strip_artist_prefix(query) or query
+    key = _artist_pool_key(source_name, query)
+    with _search_state_lock:
+        pools, seen_by_pool = _load_artist_search_state()
+        pool = pools.get(key)
+    is_new = pool is None
+    if is_new:
+        candidates = _build_artist_pool_candidates(query, source_name)
+        if not candidates:
+            raise RuntimeError(
+                f"没有找到画师「{_normalize_artist_query(query)}」的汉化作品。"
+            )
+        with _search_state_lock:
+            pools, seen_by_pool = _load_artist_search_state()
+            pool = pools.get(key)
+            if pool is None:
+                pool = {
+                    "source": _canonical_tag_pool_source(source_name),
+                    "keyword": _normalize_artist_query(query),
+                    "all": candidates,
+                    "cursor": 0,
+                    "created_at": time.time(),
+                    "updated_at": time.time(),
+                }
+                pools[key] = pool
+                seen_by_pool.setdefault(key, set())
+                while len(pools) > _ARTIST_POOL_MAX:
+                    old_key = next(iter(pools))
+                    pools.pop(old_key, None)
+                    seen_by_pool.pop(old_key, None)
+                _save_artist_search_state(pools, seen_by_pool)
+                is_new = True
+            else:
+                is_new = False
+    all_items = pool.get("all") or []
+    cursor = int(pool.get("cursor") or 0)
+    seen = seen_by_pool.get(key, set())
+    selected: list[dict] = []
+    i = cursor
+    while i < len(all_items) and len(selected) < limit:
+        item = all_items[i]
+        i += 1
+        if _result_identity(item) in seen:
+            continue
+        selected.append(dict(item))
+    exhausted = i >= len(all_items)
+    if not selected:
+        with _search_state_lock:
+            pools, seen_by_pool = _load_artist_search_state()
+            current = pools.get(key)
+            if current is not None:
+                current["cursor"] = i
+                current["updated_at"] = time.time()
+                _save_artist_search_state(pools, seen_by_pool)
+        if exhausted:
+            raise RuntimeError(
+                f"画师「{_normalize_artist_query(query)}」的汉化作品已翻完一轮，"
+                "可换个画师或更换漫画源。"
+            )
+        raise RuntimeError(
+            f"没有找到画师「{_normalize_artist_query(query)}」的汉化作品。"
+        )
+    with _search_state_lock:
+        pools, seen_by_pool = _load_artist_search_state()
+        current = pools.get(key)
+        if current is not None:
+            current["cursor"] = i
+            current["updated_at"] = time.time()
+            pools.pop(key, None)
+            pools[key] = current
+        seen = seen_by_pool.setdefault(key, set())
+        for r in selected:
+            seen.add(_result_identity(r))
+        _save_artist_search_state(pools, seen_by_pool)
+    return selected, {
+        "kind": "artist",
+        "label": query,
+        "is_new": is_new,
+        "exhausted": exhausted,
+    }
+
+
+def _group_tag_results(flat: list[dict], global_mode: bool) -> list[dict]:
+    if not global_mode:
+        return [{"header": None, "results": flat, "source_note": ""}]
+    labels: list[str] = []
+    try:
+        for source in _source_order():
+            label = _source_label(source)
+            if label not in labels:
+                labels.append(label)
+    except Exception:
+        pass
+    for r in flat:
+        label = r.get("source_label") or "未知源"
+        if label not in labels:
+            labels.append(label)
+    groups = []
+    for label in labels:
+        results = [r for r in flat if (r.get("source_label") or "未知源") == label]
+        if results:
+            groups.append(
+                {"header": f"【{label}】", "results": results, "source_note": ""}
+            )
+    return groups
+
+
+def _search_worker(
+    query: str,
+    source_name: str,
+    limit: int,
+    is_trending: bool,
+    range_key: str,
+    search_type: str = "auto",
+) -> tuple[list[dict], list[dict], dict]:
+    search_type = _normalize_search_type(search_type)
+    jm = None if is_trending else _normalize_jm_keyword(query)
+    if not jm and not is_trending:
+        jm_list = _split_jm_keywords(query)
+        if jm_list:
+            jm = jm_list
+    if jm:
+        source_name = "禁漫天堂"
+        search_type = "jm"
+    elif search_type == "jm":
+        raise RuntimeError("JM 号搜索需要 JM+数字或纯 5 位以上数字。")
+    elif search_type == "auto":
+        artist_query = _strip_artist_prefix(query)
+        if artist_query:
+            query = artist_query
+            search_type = "artist"
+        else:
+            search_type = "tag" if _is_probable_tag_query(query) else "title"
+    meta: dict[str, Any] = {
+        "kind": "trending" if is_trending else search_type,
+        "label": (",".join(jm) if isinstance(jm, list) else (jm or query)),
+        "is_new": False,
+        "exhausted": False,
+    }
+    if search_type == "tag" and not is_trending:
+        selected, tag_meta = _take_tag_batch(query, source_name, limit)
+        flat = [dict(r) for r in selected]
+        if not flat:
+            raise RuntimeError("没有找到匹配的漫画。")
+        _apply_cached_search_metadata(flat)
+        meta.update(tag_meta)
+        return flat, _group_tag_results(flat, bool(source_name == "全局")), meta
+    if search_type == "artist" and not is_trending:
+        selected, artist_meta = _take_artist_batch(query, source_name, limit)
+        flat = [dict(r) for r in selected]
+        if not flat:
+            raise RuntimeError("没有找到匹配的漫画。")
+        _apply_cached_search_metadata(flat)
+        meta.update(artist_meta)
+        return flat, _group_tag_results(flat, bool(source_name == "全局")), meta
+    groups: list[dict] = []
+    flat: list[dict] = []
+    global_mode = not source_name or source_name == "全局"
+    if global_mode:
+        sources = _source_order()
+        per_source = max(1, int(_cfg("global_search_per_source", 3) or 3))
+    else:
+        source = _find_source(source_name)
+        if not source:
+            raise RuntimeError(
+                f"找不到漫画源“{source_name}”，可先调用 suwayomi_sources 查看可用源。"
+            )
+        sources = [source]
+        per_source = limit
+
+    def fetch_candidates(source: dict) -> tuple[str, list[dict]]:
+        label = _source_label(source)
+        try:
+            if is_trending:
+                results = _fetch_source_manga(
+                    source,
+                    "POPULAR",
+                    filters=_trending_filters(str(source.get("id")), range_key),
+                )
+            elif isinstance(jm, list):
+                results = []
+                for number in jm:
+                    try:
+                        matches = _fetch_source_manga(source, "SEARCH", query=number)
+                    except Exception as exc:
+                        logger.warning("Suwayomi search for %s failed: %s", number, exc)
+                        continue
+                    if matches and (matches[0].get("title") or "").strip():
+                        results.append({**matches[0], "jm": number})
+            else:
+                results = _fetch_source_manga(source, "SEARCH", query=jm or query)
+        except Exception as exc:
+            if not global_mode:
+                raise
+            logger.warning(
+                "Suwayomi global search for source %s failed: %s", source.get("id"), exc
+            )
+            return label, []
+
+        candidates = []
+        for result in results:
+            genres = _normalize_genre(result.get("genre"))
+            if label == "禁漫天堂" and _is_excluded_jm_manga(genres):
+                continue
+            candidates.append(
+                {
+                    **result,
+                    "source_id": str(source.get("id") or ""),
+                    "source_label": label,
+                    "cn": bool(result.get("cn") or _is_chinese_manga(genres)),
+                }
+            )
+        if label == "禁漫天堂":
+            candidates.sort(key=lambda result: not result["cn"])
+        return label, candidates[:per_source]
+
+    if global_mode and len(sources) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
+            by_source = list(pool.map(fetch_candidates, sources))
+    else:
+        by_source = [fetch_candidates(source) for source in sources]
+
+    # Give each source a slot before taking a second result from any source.
+    selected_by_source: list[list[dict]] = [[] for _ in by_source]
+    remaining = limit
+    for position in range(min(per_source, limit)):
+        for (_, candidates), selected in zip(by_source, selected_by_source):
+            if remaining and position < len(candidates):
+                selected.append(candidates[position])
+                remaining -= 1
+        if not remaining:
+            break
+
+    for (label, _), selected in zip(by_source, selected_by_source):
+        if selected:
+            flat.extend(selected)
+            groups.append(
+                {
+                    "header": f"【{label}】" if global_mode else None,
+                    "results": selected,
+                    "source_note": "",
+                }
+            )
+    if not flat:
+        raise RuntimeError("没有找到匹配的漫画。")
+    _apply_cached_search_metadata(flat)
+    return flat, groups, meta
+
+
+def _format_search_return(
+    query: str,
+    flat: list[dict],
+    groups: list[dict],
+    is_trending: bool,
+    range_label: str,
+    source_name: str,
+    search_meta: dict | None = None,
+) -> str:
+    meta = search_meta or {}
+    if is_trending:
+        label = (
+            f"{source_name or '全局'}·{range_label}"
+            if source_name and source_name != "全局"
+            else f"全局·{range_label}"
+        )
+        head = f"已读取{label}前 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+    else:
+        label = str(meta.get("label") or query)
+        kind = str(meta.get("kind") or "title")
+        if kind == "tag":
+            if meta.get("exhausted"):
+                head = f"标签「{label}」本轮候选已全部发完，共发出 {len(flat)} 条。\n候选：\n"
+            elif meta.get("is_new"):
+                head = f"已按标签「{label}」搜索（第一批），找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+            else:
+                head = f"已按标签「{label}」换一批，找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+        elif kind == "jm":
+            head = f"已按禁漫号{label}搜索，找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+        elif kind == "author":
+            head = f"已按作者“{label}”搜索，找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+        elif kind == "artist":
+            if meta.get("exhausted"):
+                head = f"画师“{label}”的汉化作品本轮已全部发完，共发出 {len(flat)} 条。\n候选：\n"
+            elif meta.get("is_new"):
+                head = f"已按画师“{label}”搜索（第一批），找到 {len(flat)} 条汉化作品并已连封面发给用户。\n候选：\n"
+            else:
+                head = f"已按画师“{label}”换一批，继续找到 {len(flat)} 条汉化作品并已连封面发给用户。\n候选：\n"
+        else:
+            head = f"已搜索“{label}”，找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+    lines = []
+    idx = 0
+    for group in groups:
+        if group.get("header"):
+            lines.append(group["header"])
+        for r in group["results"]:
+            idx += 1
+            lines.append(_format_search_line(idx, r, group.get("source_note", "")))
+    return (
+        head
+        + "\n".join(lines)
+        + "\n用户挑选后默认用 suwayomi_download 的 search_index=编号 下载；"
+        "只有用户明确说“在线看/打开看”时才改用 suwayomi_read，不要重复索要链接。"
+    )
+
+
+def _format_chapters(
+    manga: dict, chapters: list[dict], first_index: int, total: int
+) -> str:
+    eh = _is_eh_label(manga.get("source_label"))
+    title = manga.get("title") or "未命名"
+    if eh and total == 1:
+        pages = _eh_pages(manga)
+        chapter = chapters[0]
+        name = (chapter.get("name") or "全本").strip()
+        suffix = f"，{pages} 页" if pages else ""
+        cid = chapter.get("id")
+        return f"漫画《{title}》共 1 话（{name}）{suffix}\n1. {name}（id={cid if cid is not None else '?'}）"
+
+    unit = "页" if eh else "个章节"
+    lines = [f"漫画《{title}》共 {total} {unit}："]
+    for i, ch in enumerate(chapters, first_index):
+        name = (ch.get("name") or "").strip()
+        cid = ch.get("id")
+        cid_text = f"id={cid}" if cid is not None else "id=?"
+        if eh:
+            lines.append(f"{i}. {name}（{cid_text}）")
+            continue
+        label = _chapter_label(ch, i - 1)
+        scan = (ch.get("scanlator") or "").strip() or "无字幕组"
+        pc = ch.get("pageCount")
+        pc_text = (
+            f"{int(pc)} 页" if isinstance(pc, (int, float)) and pc >= 0 else "页数未知"
+        )
+        lines.append(f"{i}. {label} {name}（{cid_text}） ｜ {scan} ｜ {pc_text}")
+    return "\n".join(lines)
+
+
+async def _show_chapter_directory(
+    session: str,
+    manga: dict,
+    chapters: list[dict],
+    requested_page: int | None,
+    direction: str,
+    recent: dict | None,
+) -> str:
+    total = len(chapters)
+    continuation_count = max(0, total - CHAPTER_FIRST_PAGE_SIZE)
+    page_count = (
+        1
+        + (continuation_count + CHAPTER_CONTINUATION_PAGE_SIZE - 1)
+        // CHAPTER_CONTINUATION_PAGE_SIZE
+    )
+    current = recent.get("directory_page", 1) if recent else 1
+    if requested_page is not None:
+        try:
+            first = int(requested_page)
+        except (TypeError, ValueError):
+            return "目录页码必须是整数。"
+        if not 1 <= first <= page_count:
+            return f"目录页码超出范围，共 {page_count} 页。"
+    elif direction == "next":
+        first = current + _CHAPTER_PAGES_PER_MESSAGE
+        if first > page_count:
+            return f"已经看完目录最后一页，共 {page_count} 页。"
+    elif direction == "prev":
+        first = max(1, current - _CHAPTER_PAGES_PER_MESSAGE)
+        if first == current:
+            return f"已经是目录第一页，共 {page_count} 页。"
+    else:
+        first = 1
+
+    last = min(page_count, first + _CHAPTER_PAGES_PER_MESSAGE - 1)
+    start = (
+        0
+        if first == 1
+        else CHAPTER_FIRST_PAGE_SIZE + (first - 2) * CHAPTER_CONTINUATION_PAGE_SIZE
+    )
+    end = min(
+        total, CHAPTER_FIRST_PAGE_SIZE + (last - 1) * CHAPTER_CONTINUATION_PAGE_SIZE
+    )
+    state = {
+        **(recent or {}),
+        "manga": dict(manga),
+        "chapters": chapters if recent else [dict(chapter) for chapter in chapters],
+        "directory_page": first,
+    }
+    shown = str(first) if first == last else f"{first}–{last}"
+    position = f"目录第 {shown} 页，共 {page_count} 页。"
+    sent = False
+    if _cfg_bool("result_cards_enabled", False) and _plugin_context:
+        pages = []
+        offset = start
+        for number in range(first, last + 1):
+            page_size = (
+                CHAPTER_FIRST_PAGE_SIZE
+                if number == 1
+                else CHAPTER_CONTINUATION_PAGE_SIZE
+            )
+            page_end = min(end, offset + page_size)
+            entries = []
+            for index, chapter in enumerate(chapters[offset:page_end], offset + 1):
+                label = _chapter_label(chapter, index - 1)
+                name = str(chapter.get("name") or "").strip()
+                entries.append(
+                    {
+                        "index": index,
+                        "label": f"{label}  {name}"
+                        if name and name != label
+                        else label,
+                        "id": chapter.get("id"),
+                        "version": str(chapter.get("scanlator") or "").strip(),
+                    }
+                )
+            pages.append((number, entries))
+            offset = page_end
+        work = {}
+        if first == 1:
+            if "directory_cover" not in state:
+                state["directory_cover"] = await asyncio.to_thread(_cover_bytes, manga)
+            count_label = f"{total} 条"
+            if _is_eh_label(manga.get("source_label")):
+                count = _eh_pages(manga)
+                count_label = f"{count} 页" if count is not None else ""
+            work = {
+                **manga,
+                "cover": state["directory_cover"],
+                "tags": _normalize_genre(manga.get("genre")),
+                "count_label": count_label,
+            }
+        sent = await _send_drawn_cards(
+            session, render_chapter_cards, work, pages, page_count
+        )
+    if recent is None or _recent_chapters.get(session) is recent:
+        _recent_chapters[session] = state
+    if sent:
+        return f"已发送《{manga.get('title') or '未命名'}》{position} 用户可按目录全局编号或 ID 选择章节。"
+    hint = "回复「目录下一页」继续查看。\n" if last < page_count else ""
+    return f"{position}\n{hint}{_format_chapters(manga, chapters[start:end], start + 1, total)}"
+
+
+def _find_chapter_by_id(chapters: list[dict], chapter_id: Any) -> dict | None:
+    try:
+        target = str(int(chapter_id))
+    except (TypeError, ValueError):
+        return None
+    for ch in chapters:
+        if str(ch.get("id")) == target:
+            return ch
+    return None
+
+
+def _subscriptions_path() -> Path:
+    return _data_dir() / "subscriptions.json"
+
+
+def _load_subscriptions() -> dict:
+    with _subscription_lock:
+        return read_json_object(_subscriptions_path())
+
+
+def _save_subscriptions(data: dict) -> None:
+    write_json_object(_subscriptions_path(), data)
+
+
+def _get_session_subscriptions(session: str) -> list[dict]:
+    with _subscription_lock:
+        return _load_subscriptions().get(session, [])
+
+
+def _persist_subscription(
+    session: str, sub: dict, previous_ids: set[str] | None = None
+) -> bool:
+    with _subscription_lock:
+        data = _load_subscriptions()
+        subs = data.get(session, [])
+        for i, item in enumerate(subs):
+            if str(item.get("manga_id")) != str(sub.get("manga_id")):
+                continue
+            if (
+                previous_ids is not None
+                and _subscription_chapter_ids(item) != previous_ids
+            ):
+                return False
+            subs[i] = sub
+            break
+        else:
+            if previous_ids is not None:
+                return False
+            subs.append(sub)
+        data[session] = subs
+        _save_subscriptions(data)
+        return True
+
+
+def _remove_work_subscriptions(session: str, manga_ids: set[str]) -> dict[str, dict]:
+    with _subscription_lock:
+        data = _load_subscriptions()
+        subs = data.get(session)
+        if not isinstance(subs, list):
+            return {}
+        removed = {}
+        remaining = []
+        for sub in subs:
+            mid = str(sub.get("manga_id")) if isinstance(sub, dict) else ""
+            if mid in manga_ids:
+                removed[mid] = sub
+            else:
+                remaining.append(sub)
+        if removed:
+            if remaining:
+                data[session] = remaining
+            else:
+                data.pop(session, None)
+            _save_subscriptions(data)
+        return removed
+
+
+def _find_subscription(session: str, manga_id: Any) -> dict | None:
+    target = str(manga_id)
+    for sub in _get_session_subscriptions(session):
+        if str(sub.get("manga_id")) == target:
+            return sub
+    return None
+
+
+def _subscription_manga_id(sub: dict) -> int | None:
+    try:
+        return int(sub.get("manga_id"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _subscription_chapter_ids(sub: dict) -> set[str]:
+    ids = sub.get("chapter_ids")
+    if not isinstance(ids, list):
+        return set()
+    return {str(x) for x in ids if str(x) != ""}
+
+
+def _set_subscription_chapter_ids(sub: dict, ids: set[str]) -> None:
+    sub["chapter_ids"] = sorted(ids)
+
+
+# ---------- 标签订阅 ----------
+
+
+def _tag_sub_key(sub: dict) -> str:
+    kind = str(sub.get("kind") or "tag")
+    return (
+        f"{kind}|{str(sub.get('source') or '')}|"
+        f"{str(sub.get('tag') or '').strip().lower()}"
+    )
+
+
+def _get_session_tag_subs(session: str) -> list[dict]:
+    with _subscription_lock:
+        data = _load_subscriptions()
+        tags = data.get("tag_subs")
+        if not isinstance(tags, dict):
+            return []
+        subs = tags.get(session)
+        return subs if isinstance(subs, list) else []
+
+
+def _persist_tag_sub(session: str, sub: dict, *, previous: dict | None = None) -> bool:
+    with _subscription_lock:
+        data = _load_subscriptions()
+        tags = data.get("tag_subs")
+        if not isinstance(tags, dict):
+            tags = {}
+            data["tag_subs"] = tags
+        subs = tags.get(session)
+        if not isinstance(subs, list):
+            subs = []
+            tags[session] = subs
+        for i, item in enumerate(subs):
+            if isinstance(item, dict) and _tag_sub_key(item) == _tag_sub_key(sub):
+                if previous is not None and item != previous:
+                    return False
+                subs[i] = sub
+                break
+        else:
+            if previous is not None:
+                return False
+            subs.append(sub)
+        _save_subscriptions(data)
+        return True
+
+
+def _remove_tag_sub(
+    session: str, tag: str, source_name: str | None = None, kind: str = ""
+) -> bool:
+    with _subscription_lock:
+        data = _load_subscriptions()
+        tags = data.get("tag_subs")
+        if not isinstance(tags, dict):
+            return False
+        subs = tags.get(session)
+        if not isinstance(subs, list):
+            return False
+        tag_low = tag.strip().lower()
+        source = source_name.strip() if source_name is not None else None
+
+        remaining = [
+            sub
+            for sub in subs
+            if not (
+                isinstance(sub, dict)
+                and str(sub.get("tag") or "").strip().lower() == tag_low
+                and (not kind or str(sub.get("kind") or "tag") == kind)
+                and (source is None or str(sub.get("source") or "").strip() == source)
+            )
+        ]
+        if len(remaining) == len(subs):
+            return False
+        if remaining:
+            tags[session] = remaining
+        else:
+            tags.pop(session, None)
+        if not tags:
+            data.pop("tag_subs", None)
+        _save_subscriptions(data)
+        return True
+
+
+def _subscribe_tag(
+    session: str, tag: str, source_name: str = ""
+) -> tuple[dict, int, list[dict]]:
+    """订阅标签：把当前能搜到的候选记为已见，返回 (订阅, 当前候选数)。"""
+    tag = (tag or "").strip()
+    if not tag:
+        raise RuntimeError("订阅标签不能为空。")
+    src = (source_name or "").strip() or _default_source_name()
+    candidates, _learned = _build_tag_pool_candidates(tag, src)
+    cap = _seen_ids_max()
+    seen = sorted({_result_identity(r) for r in candidates})[-cap:]
+    existing = None
+    for s in _get_session_tag_subs(session):
+        if isinstance(s, dict) and _tag_sub_key(s) == f"{src}|{tag.lower()}":
+            existing = s
+            break
+    if existing is not None:
+        existing["tag"] = tag
+        existing["source"] = src
+        existing["seen_ids"] = seen
+        existing["updated_at"] = time.time()
+        _persist_tag_sub(session, existing)
+        return existing, len(candidates), candidates
+    sub = {
+        "tag": tag,
+        "source": src,
+        "seen_ids": seen,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    _persist_tag_sub(session, sub)
+    return sub, len(candidates), candidates
+
+
+def _subscribe_artist(
+    session: str, artist: str, source_name: str = ""
+) -> tuple[dict, int, list[dict]]:
+    """订阅画师：只收录该画师的汉化作品，把当前候选记为已见。"""
+    artist = (artist or "").strip()
+    if not artist:
+        raise RuntimeError("订阅画师不能为空。")
+    src = (source_name or "").strip() or _default_source_name()
+    candidates = _build_artist_pool_candidates(artist, src)
+    cap = _seen_ids_max()
+    seen = sorted({_result_identity(r) for r in candidates})[-cap:]
+    existing = None
+    for s in _get_session_tag_subs(session):
+        if isinstance(s, dict) and _tag_sub_key(s) == f"artist|{src}|{artist.lower()}":
+            existing = s
+            break
+    if existing is not None:
+        existing["tag"] = artist
+        existing["source"] = src
+        existing["seen_ids"] = seen
+        existing["updated_at"] = time.time()
+        _persist_tag_sub(session, existing)
+        return existing, len(candidates), candidates
+    sub = {
+        "kind": "artist",
+        "tag": artist,
+        "source": src,
+        "seen_ids": seen,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    _persist_tag_sub(session, sub)
+    return sub, len(candidates), candidates
+
+
+def _check_tag_subscription(session: str, sub: dict) -> list[dict]:
+    """检查标签订阅：返回本次新出现的作品，并把本次候选并入已见。"""
+    keyword = str(sub.get("tag") or "").strip()
+    if not keyword:
+        return []
+    src = str(sub.get("source") or "").strip() or _default_source_name()
+    if str(sub.get("kind") or "") == "artist":
+        candidates = _build_artist_pool_candidates(keyword, src)
+    else:
+        candidates, _learned = _build_tag_pool_candidates(keyword, src)
+    seen = {str(x) for x in (sub.get("seen_ids") or [])}
+    new: list[dict] = []
+    for r in candidates:
+        ident = _result_identity(r)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        new.append(dict(r))
+    if new:
+        updated = {
+            **sub,
+            "seen_ids": sorted(seen)[-_seen_ids_max() :],
+            "updated_at": time.time(),
+        }
+        if not _persist_tag_sub(session, updated, previous=sub):
+            return []
+        sub.update(updated)
+    return new
+
+
+async def _send_tag_subscription_update(
+    session: str, sub: dict, new_results: list[dict]
+) -> None:
+    ctx = _plugin_context
+    if not ctx or not session or not new_results:
+        return
+    tag = str(sub.get("tag") or "")
+    src = str(sub.get("source") or "")
+    kind = "画师" if str(sub.get("kind") or "") == "artist" else "标签"
+    if _cfg_bool("result_cards_enabled", False):
+        rows = [
+            {
+                **manga,
+                "detail": f"{src} · {manga.get('artist') or manga.get('author') or '作者未知'}",
+                "tags": _normalize_genre(manga.get("genre")),
+                "synopsis": _clean_description_multiline(manga.get("description"), 80),
+            }
+            for manga in new_results[:10]
+        ]
+        summary = f"{kind}「{tag}」 · 新增 {len(new_results)} 部"
+        if len(new_results) > len(rows):
+            summary += f" · 显示前 {len(rows)} 部"
+        if await _send_collection_cards(
+            session, "订阅更新", "发现新作品", summary, rows
+        ):
+            return
+    lines = [f"{kind}订阅《{tag}》（来源：{src}）发现 {len(new_results)} 部新作品："]
+    for idx, r in enumerate(new_results[:20], 1):
+        title = (r.get("title") or "").strip()
+        lines.append(f"{idx}. {title}")
+    if len(new_results) > 20:
+        lines.append(f"…共 {len(new_results)} 部，可回复“订阅这部”或让我搜索。")
+    result = MessageEventResult()
+    result.chain.append(Plain("\n".join(lines)))
+    await ctx.send_message(session, result)
+
+
+async def _send_tag_subscribe_merged_card(
+    session: str,
+    card_results: list[tuple],
+    source: str,
+    kind: str = "tag",
+) -> None:
+    kind_label = "画师" if kind == "artist" else "标签"
+    rows = []
+    for keyword, count, candidates in card_results:
+        first = next(
+            (
+                manga
+                for manga in candidates
+                if manga.get("thumbnailUrl") or manga.get("thumbnail_url")
+            ),
+            {},
+        )
+        rows.append(
+            {
+                **first,
+                "title": keyword,
+                "detail": f"{source} · 已记录 {count} 部作品",
+            }
+        )
+    await _send_collection_cards(
+        session,
+        "订阅管理",
+        f"{kind_label}订阅成功",
+        f"共 {len(rows)} 个{kind_label}",
+        rows,
+    )
+
+
+def _tag_subscriptions_snapshot(data: dict, kind: str) -> list[dict]:
+    tags = data.get("tag_subs")
+    if not isinstance(tags, dict):
+        return []
+    groups = []
+    for session, subs in tags.items():
+        if not session or not isinstance(subs, list):
+            continue
+        items = []
+        for s in subs:
+            if not isinstance(s, dict):
+                continue
+            item_kind = str(s.get("kind") or "tag")
+            if kind and item_kind != kind:
+                continue
+            items.append(
+                {
+                    "tag": str(s.get("tag") or ""),
+                    "kind": item_kind,
+                    "source": str(s.get("source") or ""),
+                    "seen": len(s.get("seen_ids") or []),
+                }
+            )
+        if items:
+            groups.append({"session": str(session), "items": items})
+    return groups
+
+
+def _dashboard_subscription_snapshot(subscriptions: dict) -> dict:
+    works = []
+    chapter_count = 0
+    for session, subs in subscriptions.items():
+        if not session or not isinstance(subs, list):
+            continue
+        items = []
+        for sub in subs:
+            if not isinstance(sub, dict):
+                continue
+            count = len(_subscription_chapter_ids(sub))
+            chapter_count += count
+            items.append(
+                {
+                    "title": str(sub.get("title") or f"漫画 {sub.get('manga_id')}"),
+                    "manga_id": str(sub.get("manga_id") or ""),
+                    "source_label": str(sub.get("source_label") or ""),
+                    "chapter_count": count,
+                }
+            )
+        if items:
+            works.append({"session": session, "items": items})
+    tags = _tag_subscriptions_snapshot(subscriptions, "tag")
+    artists = _tag_subscriptions_snapshot(subscriptions, "artist")
+    return {
+        "subscription_removal_available": True,
+        "subscription_sessions": len(
+            {group["session"] for group in works + tags + artists}
+        ),
+        "subscription_count": sum(len(group["items"]) for group in works),
+        "subscription_chapter_count": chapter_count,
+        "subscriptions": works,
+        "tag_subscriptions": tags,
+        "tag_subscription_count": sum(len(group["items"]) for group in tags),
+        "artist_subscriptions": artists,
+        "artist_subscription_count": sum(len(group["items"]) for group in artists),
+    }
+
+
+def _dashboard_remove_subscription(payload: Any) -> dict:
+    if not isinstance(payload, dict):
+        return {"ok": False, "message": "删除请求格式不正确。"}
+    kind = payload.get("kind")
+    session = payload.get("session")
+    if (
+        kind not in ("work", "tag", "artist")
+        or not isinstance(session, str)
+        or not session.strip()
+    ):
+        return {"ok": False, "message": "请选择有效的会话和订阅类型。"}
+
+    with _subscription_lock:
+        if kind == "work":
+            manga_id = payload.get("manga_id")
+            if not isinstance(manga_id, (str, int)) or not str(manga_id).isdecimal():
+                return {"ok": False, "message": "作品订阅缺少有效的 ID。"}
+            removed = bool(_remove_work_subscriptions(session, {str(manga_id)}))
+        else:
+            tag = payload.get("tag")
+            source = payload.get("source")
+            if (
+                not isinstance(tag, str)
+                or not tag.strip()
+                or not isinstance(source, str)
+            ):
+                return {"ok": False, "message": "订阅缺少有效的名称或来源。"}
+            removed = _remove_tag_sub(session, tag, source, kind)
+        return {
+            "ok": True,
+            "message": "已删除订阅。" if removed else "此订阅已不存在。",
+            "data": _dashboard_subscription_snapshot(_load_subscriptions()),
+        }
+
+
+def _format_tag_subs(tag_subs: list[dict]) -> str:
+    if not tag_subs:
+        return ""
+    lines = [f"已订阅 {len(tag_subs)} 个标签/画师："]
+    for i, ts in enumerate(tag_subs, 1):
+        if not isinstance(ts, dict):
+            continue
+        kind_label = "画师" if str(ts.get("kind") or "") == "artist" else "标签"
+        lines.append(
+            f"{i}. {kind_label}「{ts.get('tag') or ''}」（来源：{ts.get('source') or '默认源'}，"
+            f"已记录 {len(ts.get('seen_ids') or [])} 条候选）"
+        )
+    return "\n".join(lines)
+
+
+async def _check_subscription(
+    session: str,
+    sub: dict,
+    allow_full: bool = False,
+    round_payloads: dict[int, dict | None] | None = None,
+) -> list[dict]:
+    manga_id = _subscription_manga_id(sub)
+    if manga_id is None:
+        return []
+    if round_payloads is not None and manga_id in round_payloads:
+        payload = round_payloads[manga_id]
+    else:
+        try:
+            payload = await asyncio.to_thread(
+                _fetch_manga_and_chapters, manga_id, False
+            )
+        except Exception as exc:
+            logger.warning(
+                "Suwayomi subscription check for %s failed: %s", manga_id, exc
+            )
+            payload = None
+        if round_payloads is not None:
+            round_payloads[manga_id] = payload
+    if payload is None:
+        return []
+
+    chapters = payload["chapters"]
+    old_ids = _subscription_chapter_ids(sub)
+    current_ids = {str(c["id"]) for c in chapters if c.get("id") is not None}
+    if current_ids == old_ids:
+        return []
+    manga = payload["manga"]
+    if manga:
+        sub["manga"] = {**manga, "source_label": sub.get("source_label") or ""}
+    sub["title"] = sub.get("title") or manga.get("title") or f"漫画 {manga_id}"
+    _set_subscription_chapter_ids(sub, current_ids)
+    if not await asyncio.to_thread(_persist_subscription, session, sub, old_ids):
+        return []
+    if not old_ids and not allow_full:
+        return []
+
+    new_chapters = [
+        chapter
+        for chapter in chapters
+        if chapter.get("id") is not None and str(chapter["id"]) not in old_ids
+    ]
+    ordered = sorted(
+        enumerate(new_chapters),
+        key=lambda t: _chapter_sort_key(t[1], t[0]),
+    )
+    return [chapter for _, chapter in ordered]
+
+
+async def _send_subscription_update(
+    session: str, sub: dict, new_chapters: list[dict]
+) -> None:
+    ctx = _plugin_context
+    if not ctx or not session or not new_chapters:
+        return
+    title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
+    lines = [f"订阅更新：《{title}》新增 {len(new_chapters)} 个章节："]
+    for idx, ch in enumerate(new_chapters, 1):
+        name = (ch.get("name") or "").strip()
+        scan = (ch.get("scanlator") or "").strip() or "无字幕组"
+        cid = ch.get("id")
+        cid_text = f"id={cid}" if cid is not None else "id=?"
+        lines.append(
+            f"{idx}. {_chapter_label(ch, idx - 1)} {name}（{cid_text}）｜{scan}"
+        )
+    if _cfg_bool("result_cards_enabled", False):
+        manga = dict(sub.get("manga") or {})
+        manga.setdefault("title", title)
+        manga.setdefault("source_label", sub.get("source_label") or "")
+        manga.setdefault("id", sub.get("manga_id"))
+        chapter_labels = []
+        for index, chapter in enumerate(new_chapters[:_UPDATE_CARD_MAX_CHAPTERS]):
+            number = _chapter_label(chapter, index)
+            name = str(chapter.get("name") or "").strip()
+            chapter_labels.append(
+                f"{number}  {name}" if name and name != number else number
+            )
+        summary = f"新增 {len(new_chapters)} 章"
+        if len(new_chapters) > len(chapter_labels):
+            summary += f" · 显示前 {len(chapter_labels)} 章"
+        if await _send_subscription_notice(
+            session, "章节更新", summary, manga, tuple(chapter_labels)
+        ):
+            return
+    result = MessageEventResult()
+    result.chain.append(Plain("\n".join(lines)))
+    await ctx.send_message(session, result)
+
+
+async def _remember_subscription_push(
+    session: str, sub: dict, new_chapters: list[dict]
+) -> None:
+    """把订阅更新说明写进 LLM 会话历史，避免下一轮把“最新话”理解成别的漫画。"""
+    ctx = _plugin_context
+    if not ctx or not session or not new_chapters:
+        return
+    conv_mgr = getattr(ctx, "conversation_manager", None)
+    if conv_mgr is None:
+        return
+    try:
+        cid = await conv_mgr.get_curr_conversation_id(session)
+        if not cid:
+            return
+        conv = await conv_mgr.get_conversation(session, cid)
+        if not conv:
+            return
+        history = json.loads(conv.history or "[]")
+        if not isinstance(history, list):
+            history = []
+        title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
+        latest = []
+        for idx, ch in enumerate(new_chapters, 1):
+            name = (ch.get("name") or "").strip()
+            latest.append(f"{_chapter_label(ch, idx - 1)} {name}".strip())
+        note = (
+            f"我刚推送了订阅更新：《{title}》新增 {len(new_chapters)} 个章节"
+            f"（{'、'.join(latest)}）。"
+            "之后用户提到“最新话/刚更新/更新了”时，"
+            "应优先用 suwayomi_download 下载这本漫画，不要把目标理解成之前的搜索结果。"
+        )
+        history.append({"role": "assistant", "content": note})
+        await conv_mgr.update_conversation(session, cid, history=history)
+    except Exception as exc:
+        logger.warning("suwayomi: failed to remember subscription push: %s", exc)
+
+
+async def _subscription_loop() -> None:
+    logger.info(
+        "suwayomi: 订阅检查循环已启动（默认每 %d 分钟检查一次，启动后立即检查）",
+        max(1, int(_cfg("subscription_check_interval", 30) or 30)),
+    )
+    while True:
+        try:
+            push = _cfg_bool("subscription_push_enabled", True)
+            data = await asyncio.to_thread(_load_subscriptions)
+            round_payloads: dict[int, dict | None] = {}
+            checked = 0
+            pushed = 0
+            if data and _plugin_context:
+                for session, subs in list(data.items()):
+                    if (
+                        session == "tag_subs"
+                        or not session
+                        or not isinstance(subs, list)
+                    ):
+                        continue
+                    for sub in subs:
+                        if not isinstance(sub, dict):
+                            continue
+                        checked += 1
+                        new_chapters = await _check_subscription(
+                            session, sub, round_payloads=round_payloads
+                        )
+                        if new_chapters and push:
+                            try:
+                                await _send_subscription_update(
+                                    session, sub, new_chapters
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Suwayomi subscription push failed: %s", exc
+                                )
+                            else:
+                                pushed += 1
+                                await _remember_subscription_push(
+                                    session, sub, new_chapters
+                                )
+                tags_data = data.get("tag_subs")
+                if isinstance(tags_data, dict) and push:
+                    for session, subs in list(tags_data.items()):
+                        if not session or not isinstance(subs, list):
+                            continue
+                        for sub in list(subs):
+                            checked += 1
+                            try:
+                                new_results = await asyncio.to_thread(
+                                    _check_tag_subscription, session, sub
+                                )
+                                if new_results:
+                                    pushed += 1
+                                    await _send_tag_subscription_update(
+                                        session, sub, new_results
+                                    )
+                            except Exception as exc:
+                                logger.warning(
+                                    "suwayomi: tag subscription check error: %s", exc
+                                )
+            logger.info(
+                "suwayomi: 订阅检查完成（检查 %d 项，推送 %d 项）",
+                checked,
+                pushed,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("suwayomi: subscription loop error: %s", exc)
+        interval_min = max(1, int(_cfg("subscription_check_interval", 30) or 30))
+        await asyncio.sleep(interval_min * 60)
+
+
+async def _send_file_message(session: str, file_path: Path, display_name: str) -> None:
+    ctx = _plugin_context
+    if not ctx or not session or not file_path.exists():
+        return
+    result = MessageEventResult()
+    result.chain.append(AstrFile(name=display_name, file=str(file_path)))
+    await ctx.send_message(session, result)
+
+
+async def _send_images(
+    session: str,
+    title: str,
+    page_paths: list[Path],
+    per_message: int,
+    total_pages: int | None = None,
+    page_offset: int = 0,
+) -> None:
+    ctx = _plugin_context
+    if not ctx or not session:
+        return
+    total = len(page_paths)
+    chapter_total = total_pages if total_pages is not None else total
+    for start in range(0, total, per_message):
+        batch = page_paths[start : start + per_message]
+        result = MessageEventResult()
+        if chapter_total > per_message:
+            real_start = page_offset + start
+            end = page_offset + min(start + len(batch), total)
+            result.chain.append(
+                Plain(f"{title}｜第 {real_start + 1}-{end} 页（共 {chapter_total} 页）")
+            )
+        else:
+            result.chain.append(Plain(f"{title}｜共 {chapter_total} 页"))
+        for p in batch:
+            result.chain.append(Image.fromFileSystem(str(p)))
+        await ctx.send_message(session, result)
+
+
+def _parse_chapter_numbers(text: str, total: int) -> list[dict]:
+    """把章节编号（如 1,3,5 或 1-3）解析成章节列表，按编号升序。"""
+    picked: list[int] = []
+    seen: set = set()
+    for part in re.split(r"[,，、\s]+", (text or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            for n in range(min(a, b), max(a, b) + 1):
+                if 1 <= n <= total and n not in seen:
+                    seen.add(n)
+                    picked.append(n)
+            continue
+        m = re.fullmatch(r"(\d+)", part)
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= total and n not in seen:
+                seen.add(n)
+                picked.append(n)
+    return picked  # 返回编号；由调用方映射到章节 dict
+
+
+def _download_chapters_batch(
+    manga: dict,
+    chapters: list[dict],
+    fmt: str,
+    merge: bool,
+) -> tuple[Path, int, Path]:
+    """批量下载多个章节：fmt=pdf 且 merge 时合并成一个 PDF；
+    fmt=zip 时打包成一个 zip（zip 内按章节名分目录）。返回 (输出文件, 总页数, 工作目录)。"""
+    title = _sanitize_filename(str(manga.get("title") or "漫画"))
+    work_dir = _downloads_dir() / f"batch_{manga.get('id')}_{int(time.time() * 1000)}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    per_chapter: list[tuple[dict, list[Path]]] = []
+    total_pages = 0
+    for idx, ch in enumerate(chapters, 1):
+        pages = _ensure_chapter_pages(ch.get("id"))
+        if not pages:
+            raise RuntimeError(
+                f"章节「{_chapter_label(ch, idx - 1)}」暂时无法获取页面，"
+                "可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+            )
+        ch_dir = (
+            work_dir / f"{idx:02d}_{_sanitize_filename(_chapter_label(ch, idx - 1))}"
+        )
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        local_pages = _download_pages(pages, ch_dir)
+        if not local_pages:
+            raise RuntimeError(f"章节「{_chapter_label(ch, idx - 1)}」页面下载失败。")
+        per_chapter.append((ch, local_pages))
+        total_pages += len(local_pages)
+    if fmt == "pdf" and merge:
+        all_pages: list[Path] = []
+        for _ch, local_pages in per_chapter:
+            all_pages.extend(sorted(local_pages))
+        safe_name = _sanitize_filename(f"{title}_合集{len(chapters)}话")
+        out = work_dir.parent / f"{safe_name}.pdf"
+        _build_pdf(all_pages, out)
+        return out, total_pages, work_dir
+    safe_name = _sanitize_filename(f"{title}_{len(chapters)}话")
+    out = work_dir.parent / f"{safe_name}.zip"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx, (_ch, local_pages) in enumerate(per_chapter, 1):
+            folder = _sanitize_filename(_chapter_label(_ch, idx - 1))
+            for p in sorted(local_pages):
+                zf.write(p, f"{folder}/{p.name}")
+    return out, total_pages, work_dir
+
+
+def _download_chapter_worker(
+    manga: dict,
+    chapter: dict,
+    fmt: str,
+    page_urls: list[str] | None = None,
+) -> tuple[Path, int, list[Path]]:
+    title = _sanitize_filename(str(manga.get("title") or "漫画"))
+    chapter_no = _chapter_label(chapter, 0).replace("话", "")
+    work_dir = _downloads_dir() / f"{manga.get('id')}_{chapter.get('id')}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pages = (
+        page_urls if page_urls is not None else _ensure_chapter_pages(chapter.get("id"))
+    )
+    if not pages:
+        raise RuntimeError(
+            "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+        )
+    local_pages = _download_pages(pages, work_dir)
+    if not local_pages:
+        raise RuntimeError("章节页面下载失败。")
+    if fmt in ("image", "jpg", "jpeg", "png"):
+        return work_dir, len(local_pages), local_pages
+    safe_name = _sanitize_filename(f"{title}_{chapter_no}")
+    if fmt == "zip":
+        out = work_dir.parent / f"{safe_name}.zip"
+        _build_zip(local_pages, out)
+    else:
+        out = work_dir.parent / f"{safe_name}.pdf"
+        _build_pdf(local_pages, out)
+    return out, len(local_pages), local_pages
+
+
+def _cleanup_paths(paths: list[Path]) -> None:
+    for p in paths:
+        try:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _reading_chapter_order(chapters: list[dict]) -> list[dict]:
+    """按话数去重后的阅读顺序，同一话多版本只留优先级最高的一版。"""
+    ordered = sorted(enumerate(chapters), key=lambda t: _chapter_sort_key(t[1], t[0]))
+    groups: dict[Any, list[dict]] = {}
+    keys: list[Any] = []
+    for idx, ch in ordered:
+        num = ch.get("chapterNumber")
+        if num is not None and str(num).strip() not in ("", "-1", "-1.0"):
+            key = ("num", num)
+        elif ch.get("sourceOrder") is not None:
+            key = ("order", ch.get("sourceOrder"))
+        else:
+            key = ("idx", idx)
+        if key not in groups:
+            groups[key] = []
+            keys.append(key)
+        groups[key].append(ch)
+    result: list[dict] = []
+    for key in keys:
+        group = groups[key]
+        best = min(
+            group,
+            key=lambda c: (
+                -_chapter_pref_score(c),
+                c.get("sourceOrder") is None,
+                c.get("sourceOrder") or 0,
+            ),
+        )
+        result.append(best)
+    return result
+
+
+def _save_reading_session(session: str, state: dict) -> None:
+    _reading_sessions[session] = state
+    while len(_reading_sessions) > 8:
+        _reading_sessions.pop(next(iter(_reading_sessions)))
+
+
+async def _send_reading_batch(session: str, state: dict) -> str:
+    page_urls = state.get("page_urls") or []
+    total = len(page_urls)
+    if not total:
+        return "当前章节没有可用的页面。"
+    start = int(state.get("page_cursor") or 0)
+    batch_size = max(1, int(state.get("batch_size") or 1))
+    end = min(start + batch_size, total)
+    selected = page_urls[start:end]
+    if not selected:
+        return "已经没有更多页面了。"
+    chapter = state.get("chapter") or {}
+    manga = state.get("manga") or {}
+    stamp = f"{time.time():.3f}".replace(".", "")
+    work_dir = (
+        _data_dir() / "read" / f"{manga.get('id')}_{chapter.get('id')}_{start}_{stamp}"
+    )
+    work_dir.mkdir(parents=True, exist_ok=True)
+    local_pages: list[Path] = []
+    try:
+        local_pages = await asyncio.to_thread(_download_pages, selected, work_dir)
+        if not local_pages:
+            return "当前批次的页面下载失败，请稍后重试。"
+        title = f"《{manga.get('title') or '未命名漫画'}》{_chapter_label(chapter, 0)}"
+        per_message = min(batch_size, max(1, int(_cfg("images_per_message", 5) or 5)))
+        await _send_images(
+            session,
+            title,
+            local_pages,
+            per_message,
+            total_pages=total,
+            page_offset=start,
+        )
+        shown = len(local_pages)
+        return f"当前显示第 {start + 1}-{start + shown} 页 / 共 {total} 页"
+    finally:
+        _cleanup_paths(local_pages)
+        _cleanup_paths([work_dir])
+
+
+async def _switch_reading_chapter(session: str, state: dict) -> str:
+    chapter = state.get("chapter") or {}
+    try:
+        page_urls = await asyncio.to_thread(_ensure_chapter_pages, chapter.get("id"))
+    except Exception as exc:
+        logger.warning("suwayomi: switch chapter pages failed: %s", exc)
+        return (
+            "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+        )
+    if not page_urls:
+        return (
+            "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+        )
+    state["page_urls"] = page_urls
+    state["page_cursor"] = 0
+    info = await _send_reading_batch(session, state)
+    return f"已切换到{_chapter_label(chapter, 0)}，{info}"
+
+
+@pydantic_dataclass
+class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_ehtop"
+    description: str = (
+        "读取 E-Hentai(表站) Toplists 前十榜单（画廊/上传者/打标签 × 全部/近一年/近一月/昨日），"
+        "并把候选文字与封面一起发给用户。"
+        "仅当用户要 E站/里站 的 榜单/排行榜/前十/昨日榜/本月榜/今年榜/历年榜 时才调用本工具；"
+        "普通找漫画/标签/画师不要用本工具（榜单条目是表站画廊，回复序号走原表站源下载）。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "list_type": {
+                    "type": "string",
+                    "enum": ["galleries", "uploader", "tagging"],
+                    "description": "榜单类型：galleries 画廊榜（默认）；uploader 上传者榜；tagging 打标签榜。",
+                },
+                "time": {
+                    "type": "string",
+                    "enum": ["all", "year", "month", "yesterday"],
+                    "description": "时间范围：all 全部/历来（默认）；year 近一年；month 近一月；yesterday 昨日。",
+                },
+            },
+            "required": [],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        list_type = (kwargs.get("list_type") or "galleries").strip().lower()
+        if list_type not in ("galleries", "uploader", "tagging"):
+            list_type = "galleries"
+        time = (kwargs.get("time") or "all").strip().lower()
+        if time not in ("all", "year", "month", "yesterday"):
+            time = "all"
+        tl_map = {
+            ("galleries", "all"): 11,
+            ("galleries", "year"): 12,
+            ("galleries", "month"): 13,
+            ("galleries", "yesterday"): 15,
+            ("uploader", "all"): 21,
+            ("uploader", "year"): 22,
+            ("uploader", "month"): 23,
+            ("uploader", "yesterday"): 25,
+            ("tagging", "all"): 31,
+            ("tagging", "year"): 32,
+            ("tagging", "month"): 33,
+            ("tagging", "yesterday"): 35,
+        }
+        tl = tl_map[(list_type, time)]
+        label_map = {
+            "galleries": "画廊榜",
+            "uploader": "上传者榜",
+            "tagging": "打标签榜",
+            "all": "全部",
+            "year": "近一年",
+            "month": "近一月",
+            "yesterday": "昨日",
+        }
+        try:
+            raw = await asyncio.to_thread(
+                _http_bytes, f"https://e-hentai.org/toplist.php?tl={tl}"
+            )
+            html = raw.decode("utf-8", "replace")
+        except Exception as exc:
+            logger.exception("suwayomi: toplist fetch failed")
+            return f"读取 E-Hentai 榜单失败：{exc}"
+        items = []
+        for m in re.finditer(
+            r'<td class="pso">#(\d+)</td>\s*<td><div class="tun"><a href="https://e-hentai\.org/g/(\d+)/([0-9a-f]+)/">(.*?)</a>',
+            html,
+            re.S,
+        ):
+            rank = int(m.group(1))
+            gid = m.group(2)
+            title = re.sub(r"<[^>]+>", "", m.group(4)).strip()
+            items.append((rank, gid, title))
+        if not items:
+            return "表站该榜单当前为空（可能今天还没生成）。"
+        eh_source = {
+            "id": _KNOWN_SOURCE_IDS.get("ExHentai", "6024400692103629868"),
+            "displayName": "ExHentai",
+            "lang": "en",
+        }
+        rows = []
+        for _rank, gid, title in items:
+            try:
+                found = await asyncio.to_thread(
+                    _fetch_source_manga,
+                    eh_source,
+                    "SEARCH",
+                    query=f"gid:{gid}",
+                    max_pages=1,
+                )
+                one = None
+                if found:
+                    one = next(
+                        (x for x in found if f"/g/{gid}/" in str(x.get("url", ""))),
+                        found[0],
+                    )
+                if not one:
+                    continue
+                row = dict(one)
+                row["title"] = row.get("title") or title
+                row["source_id"] = str(eh_source["id"])
+                row["source_label"] = "ExHentai"
+                rows.append(row)
+            except Exception as exc:
+                logger.warning(
+                    "suwayomi: toplist item gid %s resolve failed: %s", gid, exc
+                )
+        if not rows:
+            return "榜单条目都未能解析成可下载漫画，请稍后再试。"
+        groups = [{"header": None, "results": rows, "source_note": ""}]
+        subtitle = f"{label_map[list_type]}·{label_map[time]} Top{len(rows)}"
+        try:
+            await _send_search_message(session, groups, subtitle)
+        except Exception as exc:
+            logger.exception("suwayomi: send toplist message failed")
+            return f"榜单读取成功但发送失败：{exc}"
+        lines = [_format_search_line(i, r, "") for i, r in enumerate(rows, 1)]
+        head = f"已读取表站{label_map[list_type]}·{label_map[time]} Top{len(rows)}（文字与封面已发）：\n"
+        return (
+            head
+            + "\n".join(lines)
+            + "\n回复序号即可按表站源下载；要在线阅读请说“在线看”。"
+        )
+
+
+@pydantic_dataclass
+class SuwayomiSearchTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_search"
+    description: str = (
+        "用户单独发一串 5 位以上纯数字时，第一优先级视为禁漫 JM 号并调用本工具查询，禁止改走其他工具。"
+        "仅当用户明确要求搜索/查找/下载漫画、本子、标签、作者、画师，或给出 JM 号"
+        "（JM1459800、纯数字 1459800 或批量号码），或要求热榜/换一批/随机时，才调用本工具；"
+        "给出 JM 号或纯数字时必须调用本工具查询。"
+        "用户只是做知识问答（如“网上还有什么有名的成人月刊/介绍一下这类杂志/哪些比较出名”）时，"
+        "直接根据知识回答，不要调用本工具、不要自行去漫画库搜索。"
+        "在本机 Suwayomi 漫画库里搜索漫画，并把候选文字与封面一起发给用户。"
+        "支持按漫画名、标签、作者、画师搜索；支持禁漫天堂的 JM 号"
+        "（JM1459800 或纯数字 1459800，小写 jm 会自动转大写）；"
+        "支持一次给多个 JM 号批量查询（如 JM1459800、1459801 或 1234567,1234568，"
+        "用逗号/空格/顿号分隔），每个 JM 号返回一条对应漫画；"
+        "用户说“搜索XX/找XX”且 XX 是标签词（如纯爱、后宫、处女、催眠、巨乳、萝莉）时，"
+        "即使没明说“标签”两个字也必须传 search_type=tag；插件还会自动识别常见标签词兜底，"
+        "只返回真正带该标签的漫画，不能把标题碰巧带词但没有该标签的作品混进来；"
+        "找特定漫画名时用 search_type=title，找作者用 author，找画师用 artist。"
+        "用户说“换一批/换点新的/再来一批”时，继续调用本工具并传相同 keyword 和"
+        "search_type（tag 或 artist），不要换关键词，插件会返回该标签/画师下一批不重复的候选；"
+        "画师搜索只返回汉化作品，换一批会按原顺序继续抽取后面的汉化作品；"
+        "用户说“换个标签/换个画师/搜新词”才换 keyword。"
+        "也支持热榜查询：mode=trending，range=日榜/周榜/月榜"
+        "（日榜即过去24小时/今天）。source 不填时使用插件默认源"
+        "（默认禁漫天堂）；只有用户明确说“全部/全局/所有源”时才把"
+        "search_all_sources=true，按漫画源分组搜索，每个漫画源默认各抽取 3 本"
+        "（可在插件设置 global_search_per_source 修改），各源合计仍受 limit 限制；"
+        "用户说第几条后，默认用 suwayomi_download 下载；"
+        "只有用户明确说“在线看/打开看”时才改用 suwayomi_read 在线阅读。"
+        "默认固定 6 条；只有用户明确说出数量（如“看3条”）才改 limit。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "description": "搜索词：漫画名（默认）、标签（search_type=tag）、作者（author）、画师（artist）、JM 号。热榜模式可不填。",
+                },
+                "search_type": {
+                    "type": "string",
+                    "enum": ["auto", "title", "tag", "author", "artist", "jm"],
+                    "description": "搜索类型：auto 自动判断（默认）；tag=严格按标签过滤；title=按漫画名；author=按作者；artist=按画师（只返回汉化作品，换一批按原顺序继续）；jm=禁漫天堂 JM 号。用户说“搜纯爱/找后宫/带处女标签”这类标签搜索时必须传 tag。",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "具体漫画源名，如禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站在源设置切换)。不填用插件默认源；不要在这一项填全局/全部。",
+                },
+                "search_all_sources": {
+                    "type": "boolean",
+                    "description": "仅当用户明确要求搜全部/全局/所有源时为 true。默认 false，不要随意开启。",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["search", "trending"],
+                    "description": "search 普通搜索；trending 热榜。默认 search。",
+                },
+                "range": {
+                    "type": "string",
+                    "enum": ["日榜", "周榜", "月榜"],
+                    "description": "仅热榜：日榜=过去24小时/今天，周榜=过去7天，月榜=过去30天。默认日榜。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "可选，返回条数。默认固定 6；仅用户明确说数量时才填。",
+                },
+            },
+            "required": [],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        query = (kwargs.get("keyword") or "").strip()
+        mode = (kwargs.get("mode") or "search").strip().lower()
+        search_type = _normalize_search_type(kwargs.get("search_type"))
+        source_name = (kwargs.get("source") or "").strip()
+        search_all = bool(kwargs.get("search_all_sources") or False)
+        if source_name in ("全局", "全部", "所有", "all", "global"):
+            search_all = True
+            source_name = ""
+        if search_all:
+            source_name = "全局"
+        elif not source_name:
+            source_name = _default_source_name()
+        range_key = _normalize_range(kwargs.get("range") or "日榜")
+        range_label = {"day": "日榜", "week": "周榜", "month": "月榜"}[range_key]
+        limit = int(kwargs.get("limit") or _cfg("search_limit", 6) or 6)
+        limit = max(1, min(limit, 20))
+        if mode == "trending":
+            if query:
+                query = ""
+        elif not query:
+            return "没有提供搜索关键词。"
+        try:
+            flat, groups, search_meta = await asyncio.to_thread(
+                _search_worker,
+                query,
+                source_name,
+                limit,
+                mode == "trending",
+                range_key,
+                search_type,
+            )
+        except Exception as exc:
+            logger.exception("suwayomi: search failed")
+            return f"搜索失败：{exc}"
+        if mode == "trending":
+            subtitle = f"{source_name}·{range_label}"
+        else:
+            subtitle = query
+            if search_meta.get("kind") in ("tag", "artist"):
+                if search_meta.get("exhausted"):
+                    subtitle = f"{query}·本轮已翻完"
+                elif search_meta.get("is_new"):
+                    subtitle = f"{query}·第一批"
+                else:
+                    subtitle = f"{query}·换一批"
+        await _send_search_message(session, groups, subtitle)
+        return _format_search_return(
+            query,
+            flat,
+            groups,
+            mode == "trending",
+            range_label,
+            source_name,
+            search_meta,
+        )
+
+
+@pydantic_dataclass
+class SuwayomiDownloadTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_download"
+    description: str = (
+        "下载用户选中的漫画章节并发送 PDF/ZIP 或图片；候选来自 suwayomi_search 搜索结果，"
+        "或 suwayomi_library 的 list/random 书架抽取（第N部同样用 search_index 编号）。"
+        "用户说“第几条”时填 search_index=编号；默认直接下载第一话"
+        "（同一章节有多个版本时优先熟肉/汉化版本），不列章节列表；"
+        "只有用户明确要求“列章节列表/看看有哪些章节”时才设 list_chapters=true，"
+        "目录首页10条、续页13条，打开时显示前两页。用户说“目录下一页/上一页”用 chapter_page_action=next/prev，"
+        "说“目录第N页”用 chapter_page=N，从该页起显示最多两页。目录翻页可省略 search_index。"
+        "如果用户只说“下一页”，按当前上下文区分目录翻页和在线看翻页。"
+        "之后用户选目录编号时带 chapter_index=编号，跨页编号继续累计；"
+        "若用户提到具体 id=... 的可带 chapter_id=编号 精确选择重复章节版本。"
+        "用户说“把第1、3、5话合并成一个PDF”时填 chapters=1,3,5 且 format=pdf、merge=true，"
+        "会下载这些章节合并成一个 PDF；说“按章节打包成压缩包/下载这几话的压缩包”时"
+        "填 chapters 且 format=zip，会打包成一个 zip（zip 内按章节名分目录）；"
+        "多章节下载是否默认合并由插件配置“多章节默认合并下载”开关控制。"
+        "用户说“把这几部漫画都下载了/批量下载这些”时填 mangas=1,2,3（候选编号），"
+        "每部漫画独立下载第一话并各自生成 PDF/ZIP 文件。"
+        "format 默认 pdf，可选 zip 或 image（发送图片）。"
+        "图片超过阈值时工具会先询问用户继续发图片/转 PDF/ZIP，"
+        "用户回答后把 choice 设为 images/pdf/zip 继续。"
+        "下载一般需要几十秒，JPEG/PNG 页面会先经本地 Suwayomi 缓存。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "search_index": {
+                    "type": "integer",
+                    "description": "用户选中的候选编号（第几条/第几部）：对应 suwayomi_search 结果或 suwayomi_library list/random 书架抽取。",
+                },
+                "list_chapters": {
+                    "type": "boolean",
+                    "description": "仅列出章节列表不下载？默认 false。只有用户明确要求列章节时才设 true。",
+                },
+                "chapter_page": {
+                    "type": "integer",
+                    "description": "打开指定的目录页，从这个页码起显示最多两页，从1开始。用于目录，不用于在线看的漫画页。",
+                },
+                "chapter_page_action": {
+                    "type": "string",
+                    "enum": ["next", "prev"],
+                    "description": "最近的章节目录向前或向后翻两页。无需重新提供漫画编号。",
+                },
+                "chapter_index": {
+                    "type": "integer",
+                    "description": "从最近目录选章节的全局编号；跨页不重新编号。不填时默认下载第一话。",
+                },
+                "chapter_id": {
+                    "type": "string",
+                    "description": "可选，按章节列表里的 id 精确选择，适合同一话有生肉/熟肉等多版本时指定确切版本。",
+                },
+                "chapters": {
+                    "type": "string",
+                    "description": "可选，批量下载多个章节：填已列出章节的编号，多个用逗号/空格或连字符（如 1,3,5 或 1-3）。",
+                },
+                "merge": {
+                    "type": "boolean",
+                    "description": "仅 chapters 时用：把多个章节合并成一个 PDF（zip 自动按章节分目录）。不填时按插件配置“多章节默认合并下载”决定。",
+                },
+                "mangas": {
+                    "type": "string",
+                    "description": "可选，批量下载多部漫画：填 suwayomi_search 候选编号，多个用逗号/空格或连字符（如 1,2,3 或 1-3），每部独立下载第一话并各自生成 PDF/ZIP 文件。",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["pdf", "zip", "image", "jpg", "jpeg", "png"],
+                    "description": "输出格式：pdf（默认）、zip、image/jpg/jpeg/png（逐张发图片）。",
+                },
+                "choice": {
+                    "type": "string",
+                    "enum": ["images", "pdf", "zip"],
+                    "description": "仅当上一次图片模式因超过阈值询问用户后，用户回答继续发图片/转pdf/转zip 时填写。",
+                },
+            },
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        search_index = kwargs.get("search_index")
+        chapter_page = kwargs.get("chapter_page")
+        chapter_page_action = (
+            str(kwargs.get("chapter_page_action") or "").strip().lower()
+        )
+        if chapter_page_action not in ("", "next", "prev"):
+            return "目录翻页仅支持 next 或 prev。"
+        list_chapters = bool(
+            kwargs.get("list_chapters")
+            or chapter_page is not None
+            or chapter_page_action
+        )
+        chapter_index = kwargs.get("chapter_index")
+        chapter_id = kwargs.get("chapter_id")
+        chapters_arg = (kwargs.get("chapters") or "").strip()
+        mangas_arg = (kwargs.get("mangas") or "").strip()
+        merge = kwargs.get("merge")
+        if merge is None:
+            merge = _cfg_bool("batch_merge_default", True)
+        merge = bool(merge)
+        fmt = (
+            (kwargs.get("format") or str(_cfg("download_format", "pdf")))
+            .strip()
+            .lower()
+        )
+        if fmt in ("jpg", "jpeg", "png"):
+            fmt = "image"
+        if fmt not in ("pdf", "zip", "image"):
+            fmt = "pdf"
+        choice = (kwargs.get("choice") or "").strip().lower()
+
+        if choice:
+            job = _pending_jobs.pop(session, None)
+            if not job:
+                return "没有找到待处理的漫画下载，请重新用 suwayomi_search 挑选。"
+            fmt = {"images": "image", "pdf": "pdf", "zip": "zip"}.get(choice, fmt)
+            try:
+                out, page_count, local_pages = await asyncio.to_thread(
+                    _download_chapter_worker,
+                    job["manga"],
+                    job["chapter"],
+                    fmt,
+                )
+            except Exception as exc:
+                logger.exception("suwayomi: resume download failed")
+                return f"下载失败：{exc}"
+            if fmt == "image":
+                try:
+                    await _send_images(
+                        session,
+                        f"{job['manga'].get('title')}｜{_chapter_label(job['chapter'], 0)}",
+                        local_pages,
+                        max(1, int(_cfg("images_per_message", 5) or 5)),
+                    )
+                    _cleanup_paths([out])
+                    return f"已把该章节的 {page_count} 张图片发给用户。"
+                finally:
+                    _cleanup_paths(local_pages)
+            await _send_file_message(session, out, out.name)
+            work_dir = (
+                _downloads_dir()
+                / f"{job['manga'].get('id')}_{job['chapter'].get('id')}"
+            )
+            _cleanup_paths([out])
+            _cleanup_paths([work_dir])
+            _cleanup_paths(local_pages)
+            return f"已下载并发送《{job['manga'].get('title')}》{_chapter_label(job['chapter'], 0)}，共 {page_count} 页，格式：{choice.upper()}。"
+
+        if mangas_arg:
+            if fmt not in ("pdf", "zip"):
+                return "多部漫画批量下载只支持 PDF 或 ZIP（每部独立一个文件）。"
+            nums = _parse_chapter_numbers(mangas_arg, 20)
+            if not nums:
+                return (
+                    "多部漫画编号无效，请用 suwayomi_search 候选里的编号（如 1,2,3）。"
+                )
+            done: list[str] = []
+            fails: list = []
+            for n in nums:
+                rr = _resolve_search_result(session, n)
+                if not rr:
+                    fails.append((n, "候选编号不存在"))
+                    continue
+                manga = {
+                    "id": rr["id"],
+                    "title": rr.get("title") or "",
+                    "source_label": rr.get("source_label") or "",
+                    "thumbnailUrl": rr.get("thumbnailUrl")
+                    or rr.get("thumbnail_url")
+                    or "",
+                    "author": rr.get("author") or "",
+                    "artist": rr.get("artist") or "",
+                    "genre": _normalize_genre(rr.get("genre")),
+                    "description": rr.get("description") or "",
+                    "status": rr.get("status") or "UNKNOWN",
+                }
+                try:
+                    payload = await asyncio.to_thread(
+                        _fetch_manga_and_chapters, rr["id"]
+                    )
+                    _merge_manga_meta(manga, payload.get("manga") or {})
+                    chs = payload.get("chapters") or []
+                    if not chs:
+                        fails.append((n, "没有可用章节"))
+                        continue
+                    chapter = _pick_first_chapter(chs)
+                    out, pc, lp = await asyncio.to_thread(
+                        _download_chapter_worker, manga, chapter, fmt
+                    )
+                    await _send_file_message(session, out, out.name)
+                    _cleanup_paths([out])
+                    _cleanup_paths(
+                        [_downloads_dir() / f"{manga.get('id')}_{chapter.get('id')}"]
+                    )
+                    _cleanup_paths(lp)
+                    done.append(
+                        f"《{manga.get('title') or '未命名'}》{_chapter_label(chapter, 0)}（{pc}页）"
+                    )
+                except Exception as exc:
+                    fails.append((n, str(exc)[:100]))
+            head = (
+                f"已下载并发送 {len(done)} 部漫画（每部独立一个文件）：\n"
+                + "\n".join(f"  - {d}" for d in done)
+            )
+            if fails:
+                head += (
+                    "\n失败 "
+                    + str(len(fails))
+                    + " 部："
+                    + "；".join(f"#{n} {msg}" for n, msg in fails)
+                )
+            return head
+        recent = _recent_chapters.get(session)
+        if search_index is None and (
+            list_chapters
+            or chapter_index is not None
+            or chapter_id is not None
+            or chapters_arg
+        ):
+            result = recent["manga"] if recent else None
+        else:
+            result = _resolve_search_result(session, search_index)
+        if not result:
+            if chapter_page_action or (
+                chapter_page is not None and search_index is None
+            ):
+                return "还没有章节目录，请先选择漫画并打开目录。"
+            return "没有找到对应的候选编号，请先调用 suwayomi_search 搜索并发候选列表。"
+        if recent and str(recent["manga"].get("id")) != str(result["id"]):
+            recent = None
+        if chapter_page_action and recent is None:
+            return "还没有这部漫画的章节目录，请先打开目录。"
+
+        manga = {
+            "id": result["id"],
+            "title": result.get("title") or "",
+            "source_label": result.get("source_label") or "",
+            "thumbnailUrl": result.get("thumbnailUrl")
+            or result.get("thumbnail_url")
+            or "",
+            "author": result.get("author") or "",
+            "artist": result.get("artist") or "",
+            "genre": _normalize_genre(result.get("genre")),
+            "description": result.get("description") or "",
+            "status": result.get("status") or "UNKNOWN",
+        }
+        use_recent = recent and (
+            (
+                list_chapters
+                and (
+                    search_index is None
+                    or chapter_page is not None
+                    or chapter_page_action
+                )
+            )
+            or (
+                not list_chapters
+                and (
+                    chapters_arg
+                    or chapter_index is not None
+                    or (chapter_id is not None and search_index is None)
+                )
+            )
+        )
+        if use_recent:
+            cached = recent["chapters"]
+            manga = recent["manga"]
+        else:
+            try:
+                payload = await asyncio.to_thread(
+                    _fetch_manga_and_chapters, result["id"]
+                )
+                _merge_manga_meta(manga, payload.get("manga") or {})
+                cached = payload.get("chapters") or []
+            except Exception as exc:
+                logger.exception("Suwayomi chapter lookup failed")
+                return f"读取《{manga.get('title')}》章节失败：{exc}"
+        if list_chapters:
+            if not cached:
+                return f"《{manga.get('title')}》没有可用章节。"
+            return await _show_chapter_directory(
+                session,
+                manga,
+                cached,
+                chapter_page,
+                chapter_page_action,
+                recent if use_recent else None,
+            )
+
+        if chapters_arg:
+            if fmt not in ("pdf", "zip"):
+                return "批量下载只支持 PDF（合并）或 ZIP（按章节打包），请用 format=pdf 或 format=zip。"
+            chs = cached
+            if not chs:
+                return "还没有章节列表，请先用 suwayomi_download 的 list_chapters=true 列出章节。"
+            nums = _parse_chapter_numbers(chapters_arg, len(chs))
+            if not nums:
+                return f"章节编号无效或超出范围，该漫画共 {len(chs)} 个章节。"
+            selected_chs = [chs[n - 1] for n in nums]
+            try:
+                out, page_count, batch_work = await asyncio.to_thread(
+                    _download_chapters_batch, manga, selected_chs, fmt, merge
+                )
+            except Exception as exc:
+                logger.exception("suwayomi: batch download failed")
+                return f"批量下载失败：{exc}"
+            await _send_file_message(session, out, out.name)
+            _cleanup_paths([out])
+            _cleanup_paths([batch_work])
+            ext = "PDF（合并）" if fmt == "pdf" else "ZIP（按章节分目录）"
+            return (
+                f"已下载并发送《{manga.get('title') or '未命名'}》共 {len(selected_chs)} 个章节，"
+                f"{page_count} 页，格式：{ext}。"
+            )
+
+        if chapter_id is not None:
+            chapter = _find_chapter_by_id(cached, chapter_id)
+            if not chapter:
+                return f"在章节列表里找不到 id={chapter_id}，请先列出章节查看 id。"
+        elif chapter_index is not None:
+            if not recent:
+                return "还没有章节列表，请先用 suwayomi_download 的 list_chapters=true 列出章节。"
+            try:
+                idx = int(chapter_index)
+            except (TypeError, ValueError):
+                return "章节编号格式不正确。"
+            chapters = recent["chapters"]
+            if idx < 1 or idx > len(chapters):
+                return f"章节编号超出范围，该漫画共 {len(chapters)} 个章节。"
+            chapter = chapters[idx - 1]
+            manga = recent.get("manga") or manga
+        else:
+            if not cached:
+                return "《" + str(manga.get("title")) + "》没有可用章节。"
+            chapter = _pick_first_chapter(cached)
+
+        # Check the image count before sending and reuse the fetched URLs.
+        job_pages = None
+        if fmt == "image":
+            try:
+                job_pages = await asyncio.to_thread(
+                    _ensure_chapter_pages, chapter.get("id")
+                )
+            except Exception as exc:
+                logger.warning("suwayomi: check pages failed: %s", exc)
+                job_pages = []
+            if not job_pages:
+                return "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+            threshold = max(1, int(_cfg("image_threshold", 15) or 15))
+            if len(job_pages) > threshold:
+                _pending_jobs[session] = {
+                    "manga": manga,
+                    "chapter": chapter,
+                    "format": "image",
+                }
+                return (
+                    f"该章节共 {len(job_pages)} 张图片，超过 {threshold} 张。"
+                    "请先向用户发送消息询问：继续发图片（images）、转 PDF（pdf）还是转 ZIP（zip）？"
+                )
+        try:
+            out, page_count, local_pages = await asyncio.to_thread(
+                _download_chapter_worker, manga, chapter, fmt, job_pages
+            )
+        except Exception as exc:
+            logger.exception("suwayomi: download failed")
+            return f"下载失败：{exc}"
+        if fmt == "image":
+            try:
+                await _send_images(
+                    session,
+                    f"{manga.get('title')}｜{_chapter_label(chapter, 0)}",
+                    local_pages,
+                    max(1, int(_cfg("images_per_message", 5) or 5)),
+                )
+                _cleanup_paths([out])
+                return f"已把《{manga.get('title')}》{_chapter_label(chapter, 0)}的 {page_count} 张图片发给用户。"
+            finally:
+                _cleanup_paths(local_pages)
+        await _send_file_message(session, out, out.name)
+        _cleanup_paths([out])
+        work_dir = _downloads_dir() / f"{manga.get('id')}_{chapter.get('id')}"
+        _cleanup_paths([work_dir])
+        _cleanup_paths(local_pages)
+        ext = "PDF" if fmt == "pdf" else "ZIP"
+        return f"已下载并发送《{manga.get('title')}》{_chapter_label(chapter, 0)}，共 {page_count} 页，格式：{ext}。"
+
+
+@pydantic_dataclass
+class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_sources"
+    description: str = (
+        "查看本机 Suwayomi 已安装的漫画源，或切换默认搜索源。"
+        "用户问“有哪些漫画源/默认源是什么”时用 action=list；"
+        "用户说“默认源改成哔咔/拷贝”时用 action=set 并填 source。"
+        "设置会持久保存，重启插件后仍然生效。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "set"],
+                    "description": "list 列出全部源；set 切换默认搜索源。",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "set 时填源名或源 ID，例如 禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站在源设置切换)。",
+                },
+            },
+            "required": ["action"],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        action = (kwargs.get("action") or "list").strip().lower()
+        if action == "list":
+            try:
+                sources = await asyncio.to_thread(_fetch_sources, True)
+            except Exception as exc:
+                logger.exception("suwayomi: list sources failed")
+                return f"读取漫画源失败：{exc}"
+            current = _default_source_name()
+            lines = [f"当前默认源：{current}"]
+            for src in sources:
+                sid = str(src.get("id") or "")
+                if sid == "0":
+                    continue
+                label = _source_label(src)
+                lang = str(src.get("lang") or "")
+                lines.append(f"{label}（id={sid}，lang={lang}）")
+            return "\n".join(lines)
+        if action == "set":
+            name = (kwargs.get("source") or "").strip()
+            if not name:
+                return "请提供要切换的源名或源 ID。"
+            if name in ("全局", "全部", "所有"):
+                return "默认源必须是具体漫画源，不能设为全局。"
+            source = await asyncio.to_thread(_find_source, name)
+            if not source:
+                try:
+                    available = await asyncio.to_thread(_fetch_sources, True)
+                    labels = "、".join(
+                        _source_label(s)
+                        for s in available
+                        if str(s.get("id") or "") != "0"
+                    )
+                except Exception:
+                    labels = (
+                        "禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站源设置切换)"
+                    )
+                return f"找不到漫画源“{name}”。可用源：{labels}"
+            label = _source_label(source)
+            _write_state({"default_source": label})
+            return f"已把默认漫画源切换为：{label}。"
+        return "suwayomi_sources 的 action 只支持 list 或 set。"
+
+
+@pydantic_dataclass
+class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_read"
+    description: str = (
+        "在线阅读用户从 suwayomi_search 候选里选中的漫画：按批次发送当前章节的页面图片，"
+        "并记住会话进度，支持下一页、上一页、下一话、上一话。"
+        "用户说“在线阅读/打开看”时用 action=open 并填 search_index=编号；"
+        "若用户已列过章节并指定第几话，可再填 chapter_index。"
+        "继续阅读时按用户要求填 action=next_page/prev_page/next_chapter/prev_chapter；"
+        "用户想一次多看几页时可填 batch_size（默认取插件配置 read_batch_pages）。"
+        "打开漫画后优先从第一话开始；同一话有熟肉/汉化版本时自动选汉化版。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "open",
+                        "next_page",
+                        "prev_page",
+                        "next_chapter",
+                        "prev_chapter",
+                    ],
+                    "description": "open 打开漫画并发首批页面；next_page/prev_page 翻页；next_chapter/prev_chapter 切换章节。",
+                },
+                "search_index": {
+                    "type": "integer",
+                    "description": "仅 open 需要：用户选中的候选编号，对应 suwayomi_search 结果或 suwayomi_library list/random 书架抽取。",
+                },
+                "chapter_index": {
+                    "type": "integer",
+                    "description": "可选，仅 open：从已列出的章节列表里指定第几话；不填自动从第一话开始。",
+                },
+                "batch_size": {
+                    "type": "integer",
+                    "description": "可选，每批发送多少页；默认取插件配置 read_batch_pages（5）。",
+                },
+            },
+            "required": ["action"],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        action = (kwargs.get("action") or "").strip().lower()
+        if action not in (
+            "open",
+            "next_page",
+            "prev_page",
+            "next_chapter",
+            "prev_chapter",
+        ):
+            return "suwayomi_read 的 action 只支持 open、next_page、prev_page、next_chapter、prev_chapter。"
+        batch_size = max(
+            1,
+            min(20, int(kwargs.get("batch_size") or _cfg("read_batch_pages", 5) or 5)),
+        )
+
+        if action == "open":
+            search_index = kwargs.get("search_index")
+            result = _resolve_search_result(session, search_index)
+            if not result:
+                return "没有找到对应的候选编号，请先调用 suwayomi_search 搜索并发候选列表。"
+            manga = {
+                "id": result["id"],
+                "title": result.get("title") or "",
+                "source_label": result.get("source_label") or "",
+            }
+            recent = _recent_chapters.get(session)
+            if (
+                kwargs.get("chapter_index") is not None
+                and recent
+                and str(recent["manga"].get("id")) == str(result["id"])
+            ):
+                cached = recent["chapters"]
+            else:
+                try:
+                    payload = await asyncio.to_thread(
+                        _fetch_manga_and_chapters, result["id"]
+                    )
+                    cached = payload["chapters"]
+                except Exception as exc:
+                    logger.exception("Suwayomi chapter lookup for reading failed")
+                    return f"读取《{manga.get('title')}》章节失败：{exc}"
+            if not cached:
+                return "《" + str(manga.get("title")) + "》没有可用章节。"
+            if kwargs.get("chapter_index") is not None:
+                try:
+                    idx = int(kwargs["chapter_index"])
+                except (TypeError, ValueError):
+                    return "章节编号格式不正确。"
+                if idx < 1 or idx > len(cached):
+                    return f"章节编号超出范围，该漫画共 {len(cached)} 个章节。"
+                chapter = cached[idx - 1]
+            else:
+                chapter = _pick_first_chapter(cached)
+            try:
+                page_urls = await asyncio.to_thread(
+                    _ensure_chapter_pages, chapter.get("id")
+                )
+            except Exception as exc:
+                logger.warning("suwayomi: read open pages failed: %s", exc)
+                return "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+            if not page_urls:
+                return "该章节暂时无法获取页面，可能需要在 Suwayomi 中先打开一次或检查源站登录。"
+            state = {
+                "manga": manga,
+                "chapters": cached,
+                "order": _reading_chapter_order(cached),
+                "chapter": chapter,
+                "page_urls": page_urls,
+                "page_cursor": 0,
+                "batch_size": batch_size,
+            }
+            _save_reading_session(session, state)
+            info = await _send_reading_batch(session, state)
+            return f"已打开《{manga.get('title') or '未命名漫画'}》{_chapter_label(chapter, 0)}，{info}"
+
+        state = _reading_sessions.get(session)
+        if not state:
+            return "当前没有正在阅读的漫画，请先用 suwayomi_read 的 action=open 打开。"
+        state["batch_size"] = batch_size
+        page_urls = state.get("page_urls") or []
+        total = len(page_urls)
+
+        if action == "next_page":
+            next_start = int(state.get("page_cursor") or 0) + batch_size
+            if next_start >= total:
+                return "已经是最后一页了。"
+            state["page_cursor"] = next_start
+            return await _send_reading_batch(session, state)
+
+        if action == "prev_page":
+            current = int(state.get("page_cursor") or 0)
+            prev_start = max(0, current - batch_size)
+            if prev_start == current:
+                return "已经是第一页了。"
+            state["page_cursor"] = prev_start
+            return await _send_reading_batch(session, state)
+
+        order = state.get("order") or _reading_chapter_order(
+            state.get("chapters") or []
+        )
+        if not order:
+            return "该漫画没有可切换的章节。"
+        chapter_id = str((state.get("chapter") or {}).get("id"))
+        current_pos = next(
+            (i for i, ch in enumerate(order) if str(ch.get("id")) == chapter_id),
+            None,
+        )
+        if current_pos is None:
+            cur_num = (state.get("chapter") or {}).get("chapterNumber")
+            if cur_num is not None and str(cur_num).strip() not in ("", "-1", "-1.0"):
+                current_pos = next(
+                    (
+                        i
+                        for i, ch in enumerate(order)
+                        if ch.get("chapterNumber") == cur_num
+                    ),
+                    None,
+                )
+            if current_pos is None:
+                cur_order = (state.get("chapter") or {}).get("sourceOrder")
+                current_pos = next(
+                    (
+                        i
+                        for i, ch in enumerate(order)
+                        if ch.get("sourceOrder") == cur_order
+                    ),
+                    None,
+                )
+            if current_pos is None:
+                current_pos = 0
+        if action == "next_chapter":
+            if current_pos + 1 >= len(order):
+                return "已经是最后一话。"
+            state["chapter"] = order[current_pos + 1]
+        else:
+            if current_pos <= 0:
+                return "已经是第一话。"
+            state["chapter"] = order[current_pos - 1]
+        return await _switch_reading_chapter(session, state)
+
+
+@pydantic_dataclass
+class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_subscribe"
+    description: str = (
+        "管理漫画订阅：用户说“订阅第几条/订阅这部漫画”时用 action=subscribe"
+        "并填 search_index=编号（对应 suwayomi_search 候选里的第几条）；"
+        "取消订阅用 action=unsubscribe，可填 search_index 或 manga_id，"
+        "都支持多个用逗号分隔（如 search_index=1,3,5 或 manga_id=123,456）；"
+        "查看已订阅作品用 action=list；用户要求“马上检查更新”时用 action=check"
+        "检查本会话全部订阅（也可指定 search_index/manga_id 只查一部）。"
+        "用户一次性给出多个漫画名称要求“批量订阅/都订阅/把这几部订上”时用"
+        "action=batch 并填 names（多个名称用逗号或中文逗号分隔，一次最多 20 个），"
+        "可选填 source 限定只在某个漫画源里搜索，默认用配置的默认源。"
+        "用户说“订阅XX标签/订阅纯爱/订阅萝莉/把XX标签订上”时用 action=subscribe_tag"
+        "并填 tag=标签词（多个用逗号或顿号分隔，如：纯爱、后宫），"
+        "可选 source 限定源（不填默认用当前默认源）；"
+        "“取消订阅XX标签”用 action=unsubscribe_tag 并填 tag（同样支持多个）；"
+        "用户说“订阅XX画师/订阅XX老师/关注XX作者”时用 action=subscribe_artist"
+        "并填 tag=画师名（多个用逗号或顿号分隔），只收录该画师的汉化作品；"
+        "“取消订阅XX画师”用 action=unsubscribe_artist 并填 tag；"
+        "订阅后插件按 subscription_check_interval 分钟检查一次该标签的新上架作品并推送。"
+        "订阅后插件按 subscription_check_interval 分钟检查一次新章节，"
+        "发现更新会主动推送通知，通知里的章节带 id，可用 suwayomi_download 的"
+        "chapter_id 精确选择重复章节版本。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "subscribe",
+                        "unsubscribe",
+                        "list",
+                        "check",
+                        "batch",
+                        "subscribe_tag",
+                        "unsubscribe_tag",
+                        "subscribe_artist",
+                        "unsubscribe_artist",
+                    ],
+                    "description": "subscribe 订阅候选漫画；unsubscribe 取消订阅（支持多个）；list 查看已订阅；check 检查更新；batch 按名称批量订阅；subscribe_tag 订阅标签（支持多个）；unsubscribe_tag 取消标签订阅（支持多个）；subscribe_artist 订阅画师（支持多个）；unsubscribe_artist 取消画师订阅（支持多个）。",
+                },
+                "tag": {
+                    "type": "string",
+                    "description": "subscribe_tag/unsubscribe_tag 填标签词；subscribe_artist/unsubscribe_artist 填画师名；多个用逗号或顿号分隔。",
+                },
+                "names": {
+                    "type": "string",
+                    "description": "batch 时填要订阅的漫画名称，多个名称用逗号或中文逗号分隔，一次最多 20 个。",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "可选，batch 时只在该漫画源里搜索，默认使用配置的默认源。",
+                },
+                "search_index": {
+                    "type": "string",
+                    "description": "用户刚在 suwayomi_search 候选里选的是第几条；subscribe/unsubscribe/check 可用，unsubscribe 支持多个用逗号分隔（如 1,3,5）。",
+                },
+                "manga_id": {
+                    "type": "string",
+                    "description": "可选，直接按漫画 ID 取消订阅或检查；与 search_index 二选一；unsubscribe 支持多个用逗号分隔（如 123,456）。",
+                },
+            },
+            "required": ["action"],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        action = (kwargs.get("action") or "").strip().lower()
+        if action not in (
+            "subscribe",
+            "unsubscribe",
+            "list",
+            "check",
+            "batch",
+            "subscribe_tag",
+            "unsubscribe_tag",
+            "subscribe_artist",
+            "unsubscribe_artist",
+        ):
+            return (
+                "suwayomi_subscribe 的 action 只支持 subscribe、unsubscribe、list、"
+                "check、batch、subscribe_tag、unsubscribe_tag、"
+                "subscribe_artist、unsubscribe_artist。"
+            )
+
+        if action in (
+            "subscribe_tag",
+            "unsubscribe_tag",
+            "subscribe_artist",
+            "unsubscribe_artist",
+        ):
+            is_artist = action.endswith("_artist")
+            kind = "artist" if is_artist else "tag"
+            kind_label = "画师" if is_artist else "标签"
+            keywords = [
+                t.strip()
+                for t in re.split(r"[,，、;；\s]+", kwargs.get("tag") or "")
+                if t.strip()
+            ]
+            if not keywords:
+                return f"{kind_label}订阅需要提供 tag（{'画师名' if is_artist else '标签词'}）。"
+            if len(keywords) > 20:
+                return f"一次最多批量订阅 20 个{kind_label}，请拆分后再试。"
+            if action in ("subscribe_tag", "subscribe_artist"):
+                source_name = (
+                    kwargs.get("source") or ""
+                ).strip() or _default_source_name()
+                ok_count = 0
+                exists_count = 0
+                details = []
+                card_results: list[tuple] = []
+                for kw in keywords:
+                    existing = any(
+                        isinstance(s, dict)
+                        and _tag_sub_key(s) == f"{kind}|{source_name}|{kw.lower()}"
+                        for s in _get_session_tag_subs(session)
+                    )
+                    if is_artist:
+                        sub, count, candidates = await asyncio.to_thread(
+                            _subscribe_artist, session, kw, source_name
+                        )
+                    else:
+                        sub, count, candidates = await asyncio.to_thread(
+                            _subscribe_tag, session, kw, source_name
+                        )
+                    if existing:
+                        exists_count += 1
+                    else:
+                        ok_count += 1
+                    details.append(
+                        f"{kind_label}「{kw}」（{source_name}·{count} 部候选）"
+                    )
+                    card_results.append((kw, count, candidates))
+                if _cfg_bool("result_cards_enabled", False):
+                    await _send_tag_subscribe_merged_card(
+                        session, card_results, source_name, kind=kind
+                    )
+                return (
+                    f"{kind_label}订阅完成：新增 {ok_count} 个，已存在 {exists_count} 个。\n"
+                    + "\n".join(f"- {d}" for d in details)
+                    + f"\n之后会按配置间隔自动检查这些{kind_label}的新上架作品并推送。"
+                )
+            source_name = (kwargs.get("source") or "").strip()
+            removed_count = 0
+            not_found = []
+            for kw in keywords:
+                removed = await asyncio.to_thread(
+                    _remove_tag_sub, session, kw, source_name or None, kind
+                )
+                if removed:
+                    removed_count += 1
+                else:
+                    not_found.append(kw)
+            msg = f"已取消 {removed_count} 个{kind_label}订阅。"
+            if not_found:
+                msg += f"未找到：{'、'.join(not_found)}"
+            return msg
+
+        if action == "batch":
+            names = [
+                n.strip()
+                for n in re.split(r"[,，;；]", kwargs.get("names") or "")
+                if n.strip()
+            ]
+            if not names:
+                return "批量订阅需要提供 names，多个名称用逗号或中文逗号分隔。"
+            if len(names) > 20:
+                return "一次最多批量订阅 20 部漫画，请拆分后再试。"
+            source_name = (kwargs.get("source") or "").strip() or _default_source_name()
+
+            rows = []
+            cards_enabled = _cfg_bool("result_cards_enabled", False)
+            ok_count = exists_count = fail_count = 0
+            for name in names:
+                try:
+                    flat, _groups, _meta = await asyncio.to_thread(
+                        _search_worker, name, source_name, 1, False, "day", "title"
+                    )
+                    best = flat[0] if flat else None
+                    if not best:
+                        raise RuntimeError("没有找到匹配的漫画。")
+                except Exception as exc:
+                    logger.warning("suwayomi: batch search %s failed: %s", name, exc)
+                    rows.append(
+                        {
+                            "mark": "失败",
+                            "title": name,
+                            "detail": "未找到匹配结果",
+                        }
+                    )
+                    fail_count += 1
+                    continue
+
+                manga_id = str(best.get("id") or "")
+                title = best.get("title") or name
+                source_label = best.get("source_label") or source_name
+                existing = _find_subscription(session, manga_id)
+                if existing is not None:
+                    rows.append(
+                        {
+                            **best,
+                            "mark": "已有",
+                            "title": title,
+                            "detail": f"{source_label} · 已记录 {len(_subscription_chapter_ids(existing))} 章",
+                            "synopsis": _clean_description_multiline(
+                                best.get("description")
+                            ),
+                        }
+                    )
+                    exists_count += 1
+                    continue
+
+                sub = {
+                    "manga_id": manga_id,
+                    "title": title,
+                    "source_label": source_label,
+                    "chapter_ids": [],
+                }
+                try:
+                    payload = await asyncio.to_thread(
+                        _fetch_manga_and_chapters, manga_id
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Suwayomi batch subscription baseline for %s failed: %s",
+                        manga_id,
+                        exc,
+                    )
+                else:
+                    _set_subscription_chapter_ids(
+                        sub,
+                        {
+                            str(c["id"])
+                            for c in payload["chapters"]
+                            if c.get("id") is not None
+                        },
+                    )
+                _persist_subscription(session, sub)
+                ok_count += 1
+                rows.append(
+                    {
+                        **best,
+                        "mark": "新增",
+                        "title": title,
+                        "detail": f"{source_label} · 已记录 {len(_subscription_chapter_ids(sub))} 章",
+                        "synopsis": _clean_description_multiline(
+                            best.get("description")
+                        ),
+                    }
+                )
+
+            summary = f"{ok_count} 新增, {exists_count} 已存在, {fail_count} 失败"
+            if cards_enabled:
+                await _send_collection_cards(
+                    session,
+                    "订阅管理",
+                    "批量订阅完成",
+                    f"新增 {ok_count} 部 · 已有 {exists_count} 部 · 失败 {fail_count} 部",
+                    rows,
+                )
+            return f"批量订阅完成：{summary}。"
+
+        search_index = kwargs.get("search_index")
+        manga_id = kwargs.get("manga_id")
+        if (
+            action not in ("list", "unsubscribe")
+            and search_index is not None
+            and str(search_index).strip() != ""
+        ):
+            result = _resolve_search_result(session, search_index)
+            if not result:
+                return "没有找到对应的候选编号，请先调用 suwayomi_search 搜索并发候选列表。"
+            manga_id = result["id"]
+
+        if action == "subscribe":
+            if manga_id is None or str(manga_id).strip() == "":
+                return (
+                    "订阅需要先由 suwayomi_search 选出候选，然后填 search_index=编号。"
+                )
+            result = None
+            if search_index is not None:
+                result = _resolve_search_result(session, search_index)
+            title = (result or {}).get("title") or ""
+            source_label = (result or {}).get("source_label") or ""
+            chapters: list[dict] = []
+            payload: dict = {}
+            try:
+                payload = await asyncio.to_thread(_fetch_manga_and_chapters, manga_id)
+                chapters = payload.get("chapters") or []
+                if not title:
+                    title = (payload.get("manga") or {}).get("title") or ""
+            except Exception as exc:
+                logger.warning("suwayomi: subscribe fetch %s failed: %s", manga_id, exc)
+                if not title:
+                    return f"订阅失败：无法读取该漫画信息：{exc}"
+            sub = _find_subscription(session, manga_id)
+            if sub is None:
+                sub = {
+                    "manga_id": str(manga_id),
+                    "title": title,
+                    "source_label": source_label,
+                    "chapter_ids": [],
+                }
+            else:
+                sub["title"] = title or sub.get("title")
+                sub["source_label"] = source_label or sub.get("source_label")
+            if chapters:
+                _set_subscription_chapter_ids(
+                    sub,
+                    {str(c["id"]) for c in chapters if c.get("id") is not None},
+                )
+            _persist_subscription(session, sub)
+            count = len(_subscription_chapter_ids(sub))
+            if _cfg_bool("result_cards_enabled", False):
+                card_manga = dict(result or {})
+                _merge_manga_meta(card_manga, payload.get("manga") or {})
+                if not card_manga.get("source_label"):
+                    card_manga["source_label"] = source_label
+                card_manga["id"] = str(manga_id)
+                await _send_subscription_notice(
+                    session, "订阅成功", f"已记录 {count} 章", card_manga
+                )
+            return (
+                f"已订阅《{title or manga_id}》（来源：{source_label or '未知源'}），"
+                f"当前记录 {count} 个章节，之后会按配置间隔自动检查新章节。"
+            )
+
+        if action == "unsubscribe":
+            target_ids: list[str] = []
+            if search_index is not None and str(search_index).strip() != "":
+                for part in re.split(r"[,，、;\s]+", str(search_index).strip()):
+                    if not part:
+                        continue
+                    result = _resolve_search_result(session, part)
+                    if not result:
+                        return (
+                            f"没有找到对应的候选编号 {part}，"
+                            "请先调用 suwayomi_search 搜索并发候选列表。"
+                        )
+                    target_ids.append(str(result["id"]))
+            if manga_id is not None and str(manga_id).strip() != "":
+                for part in re.split(r"[,，、;\s]+", str(manga_id).strip()):
+                    if part:
+                        target_ids.append(str(part))
+            if not target_ids:
+                return "取消订阅需要填 search_index=编号 或 manga_id（支持多个用逗号分隔）。"
+            removed = await asyncio.to_thread(
+                _remove_work_subscriptions, session, set(target_ids)
+            )
+            removed_titles = []
+            not_found = []
+            for mid in target_ids:
+                if (sub := removed.pop(mid, None)) is None:
+                    not_found.append(mid)
+                else:
+                    removed_titles.append(str(sub.get("title") or mid))
+            msg = f"已取消订阅 {len(removed_titles)} 部：{'、'.join(removed_titles)}。"
+            if not_found:
+                msg += f"未找到：{'、'.join(not_found)}"
+            return msg
+
+        if action == "list":
+            subs = _get_session_subscriptions(session)
+            tag_subs = _get_session_tag_subs(session)
+            if not subs and not tag_subs:
+                return "当前还没有任何订阅（漫画或标签）。"
+            if _cfg_bool("result_cards_enabled", False):
+                sent_cards = []
+                valid_tag_subs = [sub for sub in tag_subs if isinstance(sub, dict)]
+                artist_subs = [
+                    sub for sub in valid_tag_subs if sub.get("kind") == "artist"
+                ]
+                tag_only_subs = [
+                    sub for sub in valid_tag_subs if sub.get("kind") != "artist"
+                ]
+                if subs:
+                    metadata_slots = asyncio.Semaphore(4)
+
+                    async def load_metadata(sub: dict) -> dict:
+                        manga_id = sub.get("manga_id")
+                        try:
+                            async with metadata_slots:
+                                return await asyncio.to_thread(
+                                    _fetch_manga_card_metadata, manga_id
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "Suwayomi: failed to load subscription metadata for %s: %s",
+                                manga_id,
+                                exc,
+                            )
+                            return {}
+
+                    metadatas = await asyncio.gather(
+                        *(load_metadata(sub) for sub in subs)
+                    )
+                    rows = []
+                    for sub, manga in zip(subs, metadatas):
+                        manga_id = sub.get("manga_id")
+                        title = (
+                            manga.get("title") or sub.get("title") or f"漫画 {manga_id}"
+                        )
+                        source = (
+                            manga.get("source_label")
+                            or sub.get("source_label")
+                            or "未知源"
+                        )
+                        count = len(_subscription_chapter_ids(sub))
+                        status = _status_text(manga.get("status") or "UNKNOWN")
+                        rows.append(
+                            {
+                                **manga,
+                                "title": title,
+                                "detail": f"{source} · {count} 章 · ID {manga_id} · {status}",
+                                "tags": _normalize_genre(manga.get("genre")),
+                                "synopsis": _clean_description_multiline(
+                                    manga.get("description")
+                                ),
+                            }
+                        )
+                    sent_cards.append(
+                        await _send_collection_cards(
+                            session,
+                            "订阅管理",
+                            "漫画订阅列表",
+                            f"共 {len(rows)} 部",
+                            rows,
+                        )
+                    )
+                for group, kind_label in (
+                    (artist_subs, "画师"),
+                    (tag_only_subs, "标签"),
+                ):
+                    if not group:
+                        continue
+                    group_rows = []
+                    for sub in group:
+                        keyword = str(sub.get("tag") or "").strip()
+                        if not keyword:
+                            continue
+                        source = (
+                            str(sub.get("source") or "").strip()
+                            or _default_source_name()
+                        )
+                        count = len(sub.get("seen_ids") or [])
+                        first = {}
+                        try:
+                            if kind_label == "画师":
+                                candidates = await asyncio.to_thread(
+                                    _build_artist_pool_candidates, keyword, source
+                                )
+                            else:
+                                candidates, _ = await asyncio.to_thread(
+                                    _build_tag_pool_candidates, keyword, source
+                                )
+                            first = next(
+                                (
+                                    manga
+                                    for manga in candidates
+                                    if manga.get("thumbnailUrl")
+                                    or manga.get("thumbnail_url")
+                                ),
+                                {},
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Suwayomi: failed to find subscription cover: %s", exc
+                            )
+                        group_rows.append(
+                            {
+                                **first,
+                                "title": keyword,
+                                "detail": f"{source} · 已记录 {count} 部作品",
+                            }
+                        )
+                    sent_cards.append(
+                        await _send_collection_cards(
+                            session,
+                            "订阅管理",
+                            f"{kind_label}订阅列表",
+                            f"共 {len(group_rows)} 个{kind_label}",
+                            group_rows,
+                        )
+                    )
+                if sent_cards and all(sent_cards):
+                    return (
+                        f"已把订阅列表卡片发给用户"
+                        f"（漫画 {len(subs)} 部，"
+                        f"画师 {len(artist_subs)} 个，"
+                        f"标签 {len(tag_only_subs)} 个）。"
+                    )
+            lines = []
+            if subs:
+                lines.append(f"已订阅 {len(subs)} 部漫画：")
+                for i, sub in enumerate(subs, 1):
+                    title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
+                    source = sub.get("source_label") or "未知源"
+                    count = len(_subscription_chapter_ids(sub))
+                    lines.append(
+                        f"{i}. 《{title}》（来源：{source}，已记录章节：{count}）"
+                    )
+            if tag_subs:
+                if lines:
+                    lines.append("")
+                lines.extend(_format_tag_subs(tag_subs).strip().splitlines())
+            return "\n".join(lines)
+
+        subs = _get_session_subscriptions(session)
+        tag_subs = _get_session_tag_subs(session)
+        targets = []
+        if manga_id is not None and str(manga_id).strip() != "":
+            sub = _find_subscription(session, manga_id)
+            if sub:
+                targets.append(sub)
+        else:
+            targets = subs
+        if not targets and not tag_subs:
+            return "当前没有可检查的订阅，先订阅一部漫画或标签吧。"
+        reports = []
+        for sub in targets:
+            title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
+            new_chapters = await _check_subscription(session, sub, allow_full=True)
+            if new_chapters:
+                await _send_subscription_update(session, sub, new_chapters)
+                reports.append(f"《{title}》新增 {len(new_chapters)} 个章节，已推送。")
+            else:
+                reports.append(f"《{title}》没有新章节。")
+        for ts in tag_subs:
+            tag = ts.get("tag") or ""
+            new_results = await asyncio.to_thread(_check_tag_subscription, session, ts)
+            if new_results:
+                await _send_tag_subscription_update(session, ts, new_results)
+                reports.append(
+                    f"标签「{tag}」发现 {len(new_results)} 部新作品，已推送。"
+                )
+            else:
+                reports.append(f"标签「{tag}」没有新作品。")
+        return "\n".join(reports)
+
+
+@pydantic_dataclass
+class SuwayomiLibraryTool(FunctionTool[AstrAgentContext]):
+    name: str = "suwayomi_library"
+    description: str = (
+        "管理 Suwayomi 书架（收藏）：把搜索结果加入/移出书架，或查看书架。"
+        "用户说“加进书架/收藏/加入书架/收进书架”时用 action=add（默认）；"
+        "“移出书架/取消收藏/删除收藏”用 action=remove；"
+        "“看看书架/我收藏了什么/书架里有什么”用 action=list（默认只显示前 20 部并提示总数）；"
+        "用户说“随机抽一部/随机来一部/帮我从书架挑一部/换个口味”用 action=random，"
+        "count 可指定抽几部（默认 1）。"
+        "search_index 填候选编号（如 1,3,5，对应 suwayomi_search 结果的第几条），支持批量；"
+        "也可以直接给 manga_id（数字 ID），多个用逗号/空格分隔。"
+    )
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "remove", "list", "random"],
+                    "description": "add=加入书架（默认）、remove=移出书架、list=查看书架（前20部）、random=随机抽书架漫画。",
+                },
+                "search_index": {
+                    "type": "string",
+                    "description": "候选编号，多个用逗号/空格分隔（如 1,3,5），对应 suwayomi_search 刚发结果的第几条。",
+                },
+                "manga_id": {
+                    "type": "string",
+                    "description": "漫画数字 ID，多个用逗号/空格分隔；与 search_index 二选一。",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "仅 random 时用：随机抽几部，默认 1。",
+                },
+            },
+            "required": [],
+        }
+    )
+
+    async def call(
+        self, context: ContextWrapper[AstrAgentContext], **kwargs
+    ) -> ToolExecResult:
+        action = (kwargs.get("action") or "add").strip().lower()
+        if action not in ("add", "remove", "list", "random"):
+            return f"不支持的操作：{action}。"
+        session = _session_umo(_event_from_context(context))
+        if not session:
+            return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
+        if action == "list":
+            try:
+                nodes = await asyncio.to_thread(_fetch_library_mangas)
+                if not nodes:
+                    return "书架是空的，还没有收藏任何漫画。"
+                total = len(nodes)
+                shown = nodes[:20]
+                _remember_library_nodes(session, shown)
+                if _cfg_bool("result_cards_enabled", False):
+                    ok_card = await _send_library_card(
+                        session,
+                        shown,
+                        f"共 {total} 部（显示前 {len(shown)} 部）",
+                        "我的书架",
+                    )
+                    if ok_card:
+                        return (
+                            f"已把书架前 {len(shown)} 部以卡片发出（共 {total} 部）。"
+                            "需要更多请说“换一批”，或说“随机抽一部”。"
+                        )
+                return _list_library_mangas(nodes=nodes)
+            except Exception as exc:
+                logger.exception("suwayomi: list library failed")
+                return f"读取书架失败：{exc}"
+        if action == "random":
+            try:
+                count = max(1, int(kwargs.get("count") or 1))
+                nodes = await asyncio.to_thread(_fetch_library_mangas)
+                if not nodes:
+                    return "书架是空的，还没有收藏任何漫画。"
+                count = min(count, len(nodes))
+                picked = random.sample(nodes, count)
+                _remember_library_nodes(session, picked)
+                if _cfg_bool("result_cards_enabled", False):
+                    ok_card = await _send_library_card(
+                        session,
+                        picked,
+                        f"从书架 {len(nodes)} 部里随机抽了 {count} 部",
+                        "随机抽取",
+                        show_creator=True,
+                    )
+                    if ok_card:
+                        lines = [f"已随机抽 {count} 部并以卡片发出："]
+                        for i, nd in enumerate(picked, 1):
+                            lines.append(f"{i}. {nd.get('title') or '未命名漫画'}")
+                        lines.append(
+                            "想看哪部说“第N部”或“下载第N部”（suwayomi_download 的 search_index=编号）。"
+                        )
+                        return "\n".join(lines)
+                return _random_library_mangas(picked, len(nodes))
+            except Exception as exc:
+                logger.exception("suwayomi: random library failed")
+                return f"随机抽取失败：{exc}"
+        works = (kwargs.get("search_index") or "").strip()
+        allow_id = False
+        if not works:
+            works = (kwargs.get("manga_id") or "").strip()
+            allow_id = True
+        if not works:
+            return "请提供要加入/移出书架的候选编号（search_index）或 manga_id。"
+        manga_ids = _resolve_manga_ids(works, session, allow_id=allow_id)
+        if not manga_ids:
+            return "没有解析到有效的漫画编号/ID，请确认候选编号或 manga_id 是否正确。"
+        in_lib = action == "add"
+        ok: list = []
+        fail: list = []
+        for mid in manga_ids:
+            try:
+                await asyncio.to_thread(_set_in_library, mid, in_lib)
+                ok.append(mid)
+            except Exception as exc:
+                fail.append((mid, str(exc)[:120]))
+        verb = "加入书架" if in_lib else "移出书架"
+        lines = [f"已把 {len(ok)} 部漫画{verb}："]
+        for mid in ok:
+            lines.append(f"- id {mid} 成功")
+        if fail:
+            lines.append(f"失败 {len(fail)} 部：")
+            for mid, detail in fail:
+                lines.append(f"- id {mid}：{detail}")
+        return "\n".join(lines)
+
+
+class SuwayomiPlugin(Star):
+    def __init__(self, context: Context, config: Any = None):
+        super().__init__(context)
+        global _client, _plugin_config, _plugin_context
+        _client = self._client = SuwayomiClient(_UA)
+        _plugin_config = self.config = config or {}
+        _plugin_context = self.context
+        _load_dashboard_settings()
+        self.context.add_llm_tools(SuwayomiSearchTool())
+        self.context.add_llm_tools(SuwayomiDownloadTool())
+        self.context.add_llm_tools(SuwayomiSourcesTool())
+        self.context.add_llm_tools(SuwayomiReadTool())
+        self.context.add_llm_tools(SuwayomiSubscribeTool())
+        self.context.add_llm_tools(SuwayomiLibraryTool())
+        self.context.add_llm_tools(SuwayomiEhtopTool())
+
+    async def initialize(self) -> None:
+        global _subscription_task
+        if _subscription_task is not None and not _subscription_task.done():
+            return
+        self._register_page_api()
+        logger.info("suwayomi: 插件初始化，开始订阅检查任务")
+        _subscription_task = asyncio.create_task(_subscription_loop())
+
+    async def terminate(self) -> None:
+        global _client, _subscription_task
+        task, _subscription_task = _subscription_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        if _client is self._client:
+            _client = None
+        await asyncio.to_thread(self._client.close)
+
+    def _register_page_api(self) -> None:
+        register_api = getattr(self.context, "register_web_api", None)
+        if not callable(register_api):
+            return
+        register_api(
+            f"{PAGE_API_PREFIX}/status",
+            self._page_status,
+            ["GET"],
+            "Suwayomi dashboard status",
+        )
+        register_api(
+            f"{PAGE_API_PREFIX}/settings",
+            self._page_save_settings,
+            ["POST"],
+            "Suwayomi dashboard settings",
+        )
+        register_api(
+            f"{PAGE_API_PREFIX}/subscriptions/remove",
+            self._page_remove_subscription,
+            ["POST"],
+            "Remove a Suwayomi subscription",
+        )
+
+    async def _page_remove_subscription(self) -> dict:
+        if request is None:
+            return {"ok": False, "message": "页面请求上下文不可用。"}
+        try:
+            payload = await request.get_json(silent=True)
+            return await asyncio.to_thread(_dashboard_remove_subscription, payload)
+        except Exception:
+            logger.exception(
+                "Could not delete a Suwayomi subscription from the dashboard"
+            )
+            return {"ok": False, "message": "删除订阅失败，请稍后重试。"}
+
+    async def _page_status(self) -> dict:
+        try:
+            data = await asyncio.to_thread(_dashboard_status_snapshot)
+            return {"ok": True, "data": data}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "message": str(exc)[:300],
+                "data": {
+                    "connected": False,
+                    "error": str(exc)[:300],
+                    "config": _dashboard_snapshot(),
+                },
+            }
+
+    async def _page_save_settings(self) -> dict:
+        if request is None:
+            return {"ok": False, "message": "页面请求上下文不可用"}
+        try:
+            payload = await request.get_json(silent=True) or {}
+            ok, message = await asyncio.to_thread(
+                _dashboard_save_settings,
+                payload.get("settings") or {},
+                str(payload.get("action") or "").strip(),
+            )
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)[:300]}
+        return {
+            "ok": ok,
+            "message": message,
+            "settings": {
+                key: "" if key in _DASHBOARD_SECRET_KEYS else value
+                for key, value in _dashboard_settings.items()
+            },
+        }

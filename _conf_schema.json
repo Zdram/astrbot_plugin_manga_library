@@ -1,0 +1,135 @@
+{
+  "suwayomi_url": {
+    "description": "Suwayomi 服务地址",
+    "hint": "插件通过该地址访问 GraphQL 和页面文件，默认 http://127.0.0.1:4567。改了 Suwayomi 端口或换机器时更新这里。",
+    "type": "string",
+    "default": "http://127.0.0.1:4567"
+  },
+  "default_source": {
+    "description": "默认漫画源",
+    "hint": "未指定源时使用该源搜索。可选：禁漫天堂、哔咔漫画、拷贝漫画、E-Hentai(E站)、ExHentai(里站)。也可在对话中用 suwayomi_sources 切换，切换结果会持久保存并覆盖这里的默认值。",
+    "type": "string",
+    "default": "禁漫天堂",
+    "options": [
+      "禁漫天堂",
+      "哔咔漫画",
+      "拷贝漫画",
+      "E-Hentai",
+      "ExHentai"
+    ]
+  },
+  "download_format": {
+    "description": "默认下载格式",
+    "hint": "用户未指定格式时的输出：pdf、zip 或 image（逐张发图片）。",
+    "type": "string",
+    "default": "pdf"
+  },
+  "search_limit": {
+    "description": "搜索默认返回条数",
+    "hint": "普通搜索和热榜默认返回 6 条；用户明确说数量时会按用户数量返回，上限 20。",
+    "type": "int",
+    "default": 6
+  },
+  "global_search_per_source": {
+    "description": "全局搜索每个漫画源抽取条数",
+    "hint": "仅全局/所有源搜索时生效：每个漫画源各取前几本，默认 3，各源合计仍受搜索总条数限制。",
+    "type": "int",
+    "default": 3
+  },
+  "seen_ids_max": {
+    "description": "搜索查重记录上限",
+    "hint": "标签/画师搜索“换一批”时记住已展示漫画 ID 的最大条数，默认 3000，超出丢最旧；改完即时生效。",
+    "type": "int",
+    "default": 3000
+  },
+  "image_threshold": {
+    "description": "图片模式询问阈值",
+    "hint": "选择图片模式时，章节页数超过该值会先询问继续发图片、转 PDF 还是转 ZIP。",
+    "type": "int",
+    "default": 15
+  },
+  "images_per_message": {
+    "description": "每条消息发送图片数",
+    "hint": "图片模式下每条消息最多附加的图片数量，默认 5。",
+    "type": "int",
+    "default": 5
+  },
+  "read_batch_pages": {
+    "description": "在线阅读每批页数",
+    "hint": "suwayomi_read 每次翻页发送的图片数量，默认 5。用户明确要求时可在对话里临时覆盖。",
+    "type": "int",
+    "default": 5
+  },
+  "suwayomi_auth_mode": {
+    "description": "Suwayomi 认证方式",
+    "hint": "none 不认证；basic 用 Basic 认证；jwt 用 JWT 登录。Basic/JWT 需要填用户名密码或 token。",
+    "type": "string",
+    "default": "none"
+  },
+  "suwayomi_auth_username": {
+    "description": "Suwayomi 认证用户名",
+    "hint": "Basic 和 JWT 自动登录时使用。",
+    "type": "string",
+    "default": ""
+  },
+  "suwayomi_auth_password": {
+    "description": "Suwayomi 认证密码",
+    "hint": "Basic 和 JWT 自动登录时使用。",
+    "type": "string",
+    "default": ""
+  },
+  "suwayomi_auth_token": {
+    "description": "Suwayomi JWT token（可选）",
+    "hint": "JWT 模式优先用该 token；留空则用用户名密码自动登录并缓存。",
+    "type": "string",
+    "default": ""
+  },
+  "subscription_check_interval": {
+    "description": "订阅检查间隔（分钟）",
+    "hint": "后台每隔该时长检查一次订阅漫画的新章节，默认 30。启动后会先立即检查一次，再按该间隔轮询。",
+    "type": "int",
+    "default": 30
+  },
+  "subscription_push_enabled": {
+    "description": "订阅更新自动推送",
+    "hint": "关闭后后台只记录新章节，不主动发消息；仍可用 suwayomi_subscribe 的 check 手动检查。",
+    "type": "bool",
+    "default": true
+  },
+  "result_cards_enabled": {
+    "description": "使用漫画卡片",
+    "hint": "在本机绘制搜索结果、章节目录、书架和订阅卡片。卡片绘制或发送失败时回退到文字。",
+    "type": "bool",
+    "default": false
+  },
+  "card_badge_color": {
+    "description": "卡片底色",
+    "hint": "用于全部漫画卡片的背景。默认 #f4efe6。",
+    "type": "string",
+    "default": "#f4efe6"
+  },
+  "card_badge_text_color": {
+    "description": "卡片序号颜色",
+    "hint": "用于全部漫画卡片的序号和强调色。默认 #b93928。",
+    "type": "string",
+    "default": "#b93928"
+  },
+  "request_timeout": {
+    "description": "Suwayomi 请求超时(秒)",
+    "hint": "GraphQL 与页面下载的超时基准，默认 30。网络慢或章节较大时可调大。",
+    "type": "int",
+    "default": 30
+  },
+  "download_concurrency": {
+    "description": "章节页面下载并发数",
+    "hint": "下载章节时同时拉取的页面数，默认 4，上限 8。章节越大提速越明显；数值过大可能加重源站/Suwayomi 负担。",
+    "type": "int",
+    "default": 4
+  },
+  "batch_merge_default": {
+    "description": "多章节默认合并下载",
+    "hint": "开启后批量下载多章节默认合并成一个 PDF（ZIP 按章节分目录）；关闭则每章独立下载，需在调用时显式指定合并。",
+    "type": "bool",
+    "default": true
+  }
+}
