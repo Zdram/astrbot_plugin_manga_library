@@ -2,6 +2,12 @@
 
 漫画图书馆是 AstrBot 的 Suwayomi 插件。你可以在聊天里搜索漫画、查看书架、在线阅读、下载章节和追更，也可以在 AstrBot 管理面板里配置插件和管理订阅。
 
+## 章节目录预览
+
+以拷贝漫画的《在男女1：5的世界裡你以為還能普通地生活嗎？》为例。左侧为首页，右侧为续页。同一话的不同版本可按章节 ID 区分。
+
+![章节目录首页和续页，示例来自拷贝漫画](docs/images/chapter-directory.jpg)
+
 ## 快速开始
 
 1. 准备可从 AstrBot 访问的 Suwayomi Server，并在 Suwayomi 中安装所需的漫画源。 [Suwayomi Server](https://github.com/Suwayomi/Suwayomi-Server)
@@ -27,19 +33,13 @@
 
 章节目录首页最多显示 10 条并展示漫画信息，续页每页最多 13 条。首次打开和翻页每次最多发两页，章节编号跨页连续。同一话有多个版本时会优先选汉化版，也可以用目录中的章节 ID 精确选择。下载支持 PDF、ZIP 和图片，在线阅读默认每批发送 5 页。
 
-## 卡片预览
+## 卡片展示
 
 搜索结果、章节目录、书架、随机抽取和订阅卡片使用同一套本机绘制样式。每张搜索或书架列表最多显示 6 部，长列表自动拆页。可在管理面板调整卡片底色和序号颜色。
 
-![搜索结果和章节目录示例](docs/images/search-and-chapters.png)
-
-![随机抽取、章节更新和批量订阅示例](docs/images/library-and-subscriptions.png)
-
 ## 管理面板
 
-从 AstrBot 侧边栏打开「漫画图书馆」，可以查看连接、书架和订阅统计，调整搜索、阅读下载、推送与卡片设置，也能按会话逐条删除作品、画师和标签订阅。下面的图片使用示例数据。
-
-![漫画图书馆管理面板示例](docs/images/dashboard.png)
+从 AstrBot 侧边栏打开「漫画图书馆」，可以查看连接、书架和订阅统计，调整搜索、阅读下载、推送与卡片设置，也能按会话逐条删除作品、画师和标签订阅。
 
 | 认证方式 | 配置 |
 | --- | --- |
@@ -65,4 +65,4 @@
 
 本插件在 FFFold 的 Suwayomi 插件基础上修改。漫画图书馆维护了本机卡片、章节分页、阅读、订阅管理和 WebUI。 [上游仓库 · © Fold](https://github.com/FFFold/astrbot_plugin_suwayomi_server)
 
-代码使用 [GNU AGPL-3.0](LICENSE)。README 中的封面和示例记录为演示素材。
+代码使用 [GNU AGPL-3.0](LICENSE)。
