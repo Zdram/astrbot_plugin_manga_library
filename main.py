@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import math
 import random
 import re
 import shutil
@@ -1363,6 +1364,18 @@ def _chapter_sort_key(chapter: dict, index: int) -> tuple:
     return (cn, so)
 
 
+def _directory_chapter_key(item: tuple[int, dict]) -> tuple[float, bool, float]:
+    index, chapter = item
+    number, source_order = _chapter_sort_key(chapter, index)
+    name = str(chapter.get("name") or "").lstrip()
+    alternate = name.startswith(
+        ("其它汉化版", "其他汉化版", "其它漢化版", "其他漢化版")
+    )
+    if not math.isfinite(number) or number < 0:
+        return float("inf"), False, index
+    return number, alternate, source_order if math.isfinite(source_order) else index
+
+
 def _pick_first_chapter(chapters: list[dict]) -> dict:
     if not chapters:
         raise RuntimeError("该漫画没有可用章节")
@@ -2689,6 +2702,11 @@ async def _show_chapter_directory(
     direction: str,
     recent: dict | None,
 ) -> str:
+    if recent is None and not _is_eh_label(manga.get("source_label")):
+        chapters = [
+            chapter
+            for _, chapter in sorted(enumerate(chapters), key=_directory_chapter_key)
+        ]
     total = len(chapters)
     continuation_count = max(0, total - CHAPTER_FIRST_PAGE_SIZE)
     page_count = (
