@@ -1,68 +1,277 @@
+<div align="center">
+
+<img src="logo.png" width="120" alt="漫画图书馆 logo">
+
 # 漫画图书馆
 
-漫画图书馆是 AstrBot 的 Suwayomi 插件。你可以在聊天里搜索漫画、查看书架、在线阅读、下载章节和追更，也可以在 AstrBot 管理面板里配置插件和管理订阅。
+**astrbot_plugin_manga_library**
 
-## 章节目录预览
+在聊天里搜漫画、看热榜、在线读、下章节、追更新 —— 由你自己的 Suwayomi 驱动的 AstrBot 漫画插件
 
-以拷贝漫画的《在男女1：5的世界裡你以為還能普通地生活嗎？》为例。左侧为首页，右侧为续页。目录按话数排列，同一话的其它汉化版紧随正文，可按章节 ID 区分。
+[![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-1b5e4a?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
+[![Version](https://img.shields.io/badge/version-v1.4.4-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Suwayomi](https://img.shields.io/badge/backend-Suwayomi--Server-6b4fbb?style=flat-square)](https://github.com/Suwayomi/Suwayomi-Server)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
-![章节目录首页和续页，示例来自拷贝漫画](docs/images/chapter-directory.jpg)
+[功能](#-功能一览) · [预览](#-效果预览) · [快速开始](#-快速开始) · [聊天用法](#-聊天用法) · [AI 工具](#-ai-工具) · [配置](#%EF%B8%8F-配置项) · [常见问题](#-常见问题)
 
-## 快速开始
+</div>
 
-1. 准备可从 AstrBot 访问的 Suwayomi Server，并在 Suwayomi 中安装所需的漫画源。 [Suwayomi Server](https://github.com/Suwayomi/Suwayomi-Server)
-2. 在 AstrBot 的「插件」页安装本仓库。私有仓库可以先在 GitHub 下载 ZIP，再从 AstrBot 上传安装。手动安装时，将源码放在 `data/plugins/astrbot_plugin_manga_library/`，确保 `metadata.yaml` 与 `main.py` 直接位于该目录下，然后加载插件。
-3. 打开「漫画图书馆」，填写 Suwayomi 地址、认证方式和默认漫画源。地址从 AstrBot 进程的网络环境访问。如果两者分属不同容器，可填写 Suwayomi 服务名和端口。
-4. 给当前会话启用插件和对应的 LLM 工具。想在聊天中收到图片卡片时，打开「卡片展示 → 使用漫画卡片」。
+---
 
-在 AstrBot 4.29.4、Python 3.12 环境下验证。卡片在本机绘制，需要 Pillow 和可用的中日韩字体。Windows 可使用系统字体，Linux 可安装 Noto CJK 字体。
+## ✨ 功能一览
 
-## 聊天怎么用
+| | 功能 | 说明 |
+| :---: | --- | --- |
+| 🔍 | **多维搜索** | 按标题、标签、作者、画师或 JM 号搜索；支持「换一批」自动去重 |
+| 🌐 | **全局搜索** | 并发查询所有漫画源，优先让每个有结果的源都露面 |
+| 🔥 | **热榜** | 禁漫天堂 / 哔咔漫画 / 拷贝漫画的日、周、月榜，以及 E-Hentai / ExHentai 热榜 |
+| 📖 | **在线阅读** | 按批次发送页面，支持上一页 / 下一页 / 上一话 / 下一话 |
+| 📥 | **章节下载** | 输出 PDF、ZIP 或图片，多章节可合并为一个文件 |
+| 🈶 | **汉化优先** | 同一话有多个版本时自动选汉化版，也可用章节 ID 精确指定 |
+| 📚 | **书架** | 查看、维护书架，或从书架里随机抽几部 |
+| 🔔 | **订阅追更** | 订阅作品、标签或画师，后台定时检查并主动推送新章节 |
+| 🎴 | **漫画卡片** | 搜索结果、目录、书架、订阅以图片卡片展示，颜色可自定义 |
+| 🖥️ | **管理面板** | 在 AstrBot 侧边栏查看统计、调整设置、管理订阅 |
+
+**支持的漫画源：** 禁漫天堂 · 哔咔漫画 · 拷贝漫画 · E-Hentai · ExHentai（需在 Suwayomi 中安装对应扩展）
+
+## 📸 效果预览
+
+<div align="center">
+
+<img src="docs/images/chapter-directory.jpg" width="760" alt="章节目录卡片首页和续页">
+
+<sub>章节目录卡片：左为首页（含漫画信息），右为续页。示例来自拷贝漫画。</sub>
+
+</div>
+
+目录按话数排列，同一话的其它汉化版紧跟在正文之后，可通过右侧的章节 ID 区分和精确选择。
+
+## 🚀 快速开始
+
+### 1. 准备 Suwayomi
+
+部署一个 AstrBot 能访问到的 [Suwayomi Server](https://github.com/Suwayomi/Suwayomi-Server)，并在其中安装你需要的漫画源扩展。
+
+### 2. 安装插件
+
+- **插件市场 / 链接安装：** 在 AstrBot「插件」页，用仓库地址 `https://github.com/Zdram/astrbot_plugin_manga_library` 安装
+- **ZIP 安装：** 在 GitHub 下载 ZIP，然后在 AstrBot 中上传
+- **手动安装：** 把源码放到 `data/plugins/astrbot_plugin_manga_library/`，确保 `metadata.yaml` 和 `main.py` 直接位于该目录下，再重载插件
+
+依赖（`httpx`、`Pillow`）会通过 `requirements.txt` 自动安装。
+
+### 3. 填写配置
+
+打开插件配置或侧边栏的「漫画图书馆」面板，至少填写：
+
+| 配置 | 说明 |
+| --- | --- |
+| Suwayomi 服务地址 | 默认 `http://127.0.0.1:4567` |
+| 认证方式 | `none` / `basic` / `jwt`，见[认证方式](#认证方式) |
+| 默认漫画源 | 未指定源时搜索用的源 |
+
+> [!TIP]
+> 地址是从 **AstrBot 进程所在的网络** 去访问的。如果 AstrBot 和 Suwayomi 在不同的 Docker 容器里，填 Suwayomi 的服务名和端口，例如 `http://suwayomi:4567`。
+
+### 4. 启用并开始使用
+
+给当前会话启用插件和对应的 LLM 工具，然后直接用自然语言跟 Bot 说话即可。想收到图片卡片的话，打开「卡片展示 → 使用漫画卡片」。
+
+> [!NOTE]
+> 已在 **AstrBot 4.29.4 + Python 3.12** 下验证。卡片在本机绘制，需要可用的中日韩字体：Windows 可直接用系统字体，Linux 建议安装 Noto CJK。
+
+## 💬 聊天用法
+
+本插件以 LLM 工具的形式工作，**不需要记命令**，像下面这样说就行：
 
 | 想做什么 | 可以这样说 |
 | --- | --- |
 | 跨源搜索 | 在所有漫画源搜《深蓝图书馆》，给我 6 条结果 |
-| 标签和画师 | 搜奇幻标签。或者找这个画师的汉化作品，再换一批 |
+| 标签 / 画师 | 搜奇幻标签 · 找这个画师的汉化作品，再换一批 |
+| JM 号 | 搜 JM1459800 |
 | 热榜 | 看禁漫天堂本周热榜 |
-| 查看章节 | 列出第 2 部的章节目录。再说「目录下一页」 |
-| 在线阅读或下载 | 在线看第 2 部的第一话。或者把第 2 部第一话下成 PDF |
-| 书架 | 看看我的书架。从书架随机抽 5 部 |
-| 订阅 | 订阅第 2 部。或者订阅奇幻标签、查看订阅、马上检查更新 |
+| 查看章节 | 列出第 2 部的章节目录 → 目录下一页 |
+| 在线阅读 | 在线看第 2 部的第一话 → 下一页 / 下一话 |
+| 下载 | 把第 2 部第一话下成 PDF |
+| 书架 | 看看我的书架 · 从书架随机抽 5 部 |
+| 订阅 | 订阅第 2 部 · 订阅奇幻标签 · 查看订阅 · 马上检查更新 |
 
-搜索默认返回 6 条。全局搜索并发查询各源，优先让有结果的源各展示一条，再按每源上限补齐，总条数仍受本次搜索数量限制。支持标题、标签、作者、画师和 JM 号。
+<details>
+<summary><b>📋 行为细节（点击展开）</b></summary>
 
-章节目录首页最多显示 10 条并展示漫画信息，续页每页最多 13 条。首次打开和翻页每次最多发两页，章节编号跨页连续。同一话有多个版本时会优先选汉化版，也可以用目录中的章节 ID 精确选择。下载支持 PDF、ZIP 和图片，在线阅读默认每批发送 5 页。
+<br>
 
-## 卡片展示
+**搜索**
+- 默认返回 6 条，明确说数量时按你说的来，上限 20 条
+- 全局搜索时各源并发查询，先让每个有结果的源各展示一条，再按「每源上限」补齐，总数仍受本次搜索条数限制
+- `JM1459800` 或纯数字 `1459800` 会自动切到禁漫源，小写 `jm` 会自动转大写
 
-搜索结果、章节目录、书架、随机抽取和订阅卡片使用同一套本机绘制样式。每张搜索或书架列表最多显示 6 部，长列表自动拆页。可在管理面板调整卡片底色和序号颜色。
+**章节目录**
+- 首页最多 10 条并附带漫画信息，续页每页最多 13 条
+- 首次打开和每次翻页最多发两页，编号跨页连续
 
-## 管理面板
+**阅读与下载**
+- 在线阅读默认每批 5 页
+- 图片模式下，章节超过 15 页会先问你：继续发图、转 PDF，还是转 ZIP
+- 多章节下载默认合并为一个 PDF（ZIP 按章节分目录）
 
-从 AstrBot 侧边栏打开「漫画图书馆」，可以查看连接、书架和订阅统计，调整搜索、阅读下载、推送与卡片设置，也能按会话逐条删除作品、画师和标签订阅。
+**卡片**
+- 每张搜索或书架卡片最多 6 部，长列表自动分页
+- 卡片绘制或发送失败时自动回退为文字
 
-| 认证方式 | 配置 |
-| --- | --- |
-| `none` | 地址即可 |
-| `basic` | 用户名和密码 |
-| `jwt` | JWT Token，或用于自动登录的用户名和密码 |
+</details>
 
-订阅默认每 30 分钟检查一次。关闭自动推送后，仍可手动检查更新。面板保存的设置会同步到插件配置。备份或迁移时，可同时保留 `data/config/astrbot_plugin_manga_library_config.json` 和 `data/plugin_data/astrbot_plugin_manga_library/`。订阅、状态和临时文件都位于插件数据目录。
-
-## AI 工具
+## 🤖 AI 工具
 
 | 工具 | 用途 |
 | --- | --- |
 | `suwayomi_search` | 搜索漫画或查看热榜，返回可继续选择的编号 |
-| `suwayomi_download` | 查看章节目录、指定章节版本或下载 PDF、ZIP 和图片 |
+| `suwayomi_download` | 查看章节目录、指定章节版本，或下载 PDF / ZIP / 图片 |
 | `suwayomi_read` | 在线阅读，支持翻页和翻话 |
 | `suwayomi_library` | 查看、随机抽取和维护书架 |
-| `suwayomi_subscribe` | 管理漫画、标签和画师订阅，手动检查更新 |
-| `suwayomi_sources` | 列出漫画源或切换默认源 |
+| `suwayomi_subscribe` | 管理作品、标签和画师订阅，手动检查更新 |
+| `suwayomi_sources` | 列出漫画源或切换默认源（切换结果会持久保存） |
 | `suwayomi_ehtop` | 查看 E-Hentai / ExHentai 热榜 |
 
-## 来源和许可证
+## ⚙️ 配置项
 
-本插件在 FFFold 的 Suwayomi 插件基础上修改。漫画图书馆维护了本机卡片、章节分页、阅读、订阅管理和 WebUI。 [上游仓库 · © Fold](https://github.com/FFFold/astrbot_plugin_suwayomi_server)
+所有配置都可以在 AstrBot 插件配置页或「漫画图书馆」管理面板中修改，两边保存的内容会互相同步。
 
-代码使用 [GNU AGPL-3.0](LICENSE)。
+### 认证方式
+
+| 模式 | 需要填写 |
+| --- | --- |
+| `none` | 只填地址 |
+| `basic` | 用户名 + 密码 |
+| `jwt` | JWT Token；留空则用用户名 + 密码自动登录并缓存 |
+
+<details>
+<summary><b>📋 完整配置列表（点击展开）</b></summary>
+
+<br>
+
+**连接**
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `suwayomi_url` | `http://127.0.0.1:4567` | Suwayomi 服务地址 |
+| `suwayomi_auth_mode` | `none` | 认证方式 |
+| `suwayomi_auth_username` | — | Basic / JWT 用户名 |
+| `suwayomi_auth_password` | — | Basic / JWT 密码 |
+| `suwayomi_auth_token` | — | JWT Token（可选） |
+| `request_timeout` | `30` | 请求超时（秒） |
+
+**搜索**
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `default_source` | `禁漫天堂` | 默认漫画源 |
+| `search_limit` | `6` | 默认返回条数（上限 20） |
+| `global_search_per_source` | `3` | 全局搜索时每个源最多取几本 |
+| `seen_ids_max` | `3000` | 「换一批」去重记录上限 |
+
+**阅读与下载**
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `download_format` | `pdf` | 默认格式：`pdf` / `zip` / `image` |
+| `image_threshold` | `15` | 图片模式超过该页数时先询问 |
+| `images_per_message` | `5` | 图片模式每条消息的图片数 |
+| `read_batch_pages` | `5` | 在线阅读每批页数 |
+| `download_concurrency` | `4` | 页面下载并发数（上限 8） |
+| `batch_merge_default` | `true` | 多章节默认合并下载 |
+
+**订阅**
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `subscription_check_interval` | `30` | 检查间隔（分钟），启动后会先立即检查一次 |
+| `subscription_push_enabled` | `true` | 是否自动推送更新 |
+
+**卡片**
+
+| 配置键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `result_cards_enabled` | `false` | 是否使用漫画卡片 |
+| `card_badge_color` | `#f4efe6` | 卡片底色 |
+| `card_badge_text_color` | `#b93928` | 序号与强调色 |
+
+</details>
+
+## 🖥️ 管理面板
+
+从 AstrBot 侧边栏打开「漫画图书馆」，可以：
+
+- 查看 Suwayomi 连接状态、书架和订阅统计
+- 调整搜索、阅读下载、推送与卡片设置
+- 按会话逐条删除作品、画师和标签订阅
+
+## 💾 数据与备份
+
+订阅、状态和临时文件都存放在插件数据目录。备份或迁移时，保留下面两处即可：
+
+```
+data/config/astrbot_plugin_manga_library_config.json   # 插件配置
+data/plugin_data/astrbot_plugin_manga_library/         # 订阅、状态、临时文件
+```
+
+## ❓ 常见问题
+
+<details>
+<summary><b>连不上 Suwayomi？</b></summary>
+
+<br>
+
+先确认地址是从 AstrBot 所在环境能访问到的。AstrBot 跑在 Docker 里时，`127.0.0.1` 指的是容器自己，需要改成宿主机 IP 或 Suwayomi 的容器服务名。如果 Suwayomi 开了认证，记得把认证方式和账号一起填上。
+
+</details>
+
+<details>
+<summary><b>卡片上的中文显示成方块？</b></summary>
+
+<br>
+
+系统里缺少中日韩字体。Linux 下安装 Noto CJK 字体（如 `fonts-noto-cjk`）后重载插件即可。
+
+</details>
+
+<details>
+<summary><b>开启了卡片，但收到的还是文字？</b></summary>
+
+<br>
+
+卡片绘制或发送失败时插件会自动回退为文字。请检查 Pillow 是否安装成功、字体是否可用，以及 AstrBot 日志中的报错。
+
+</details>
+
+<details>
+<summary><b>订阅没有收到推送？</b></summary>
+
+<br>
+
+确认「订阅更新自动推送」已开启。关闭时后台只记录新章节、不主动发消息，此时可以对 Bot 说「马上检查更新」来手动检查。
+
+</details>
+
+<details>
+<summary><b>同一话有好几个版本，怎么选我想要的那个？</b></summary>
+
+<br>
+
+插件默认优先汉化版。章节目录里每一行右侧都有章节 ID，直接告诉 Bot「下载章节 ID 9116」这样就能精确选择。
+
+</details>
+
+## 🙏 致谢
+
+- 本插件基于 [FFFold/astrbot_plugin_suwayomi_server](https://github.com/FFFold/astrbot_plugin_suwayomi_server)（© Fold）修改，在此基础上新增了本机卡片、章节分页、在线阅读、订阅管理和 WebUI
+- [Suwayomi-Server](https://github.com/Suwayomi/Suwayomi-Server) —— 漫画后端
+- [AstrBot](https://github.com/AstrBotDevs/AstrBot) —— 机器人框架
+- [httpx](https://github.com/encode/httpx) · [Pillow](https://github.com/python-pillow/Pillow)
+
+## 📄 许可证
+
+本项目使用 [GNU AGPL-3.0](LICENSE) 许可证。
