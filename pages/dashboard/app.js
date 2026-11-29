@@ -88,7 +88,7 @@ const FIELDS = [
   { key: "seen_ids_max", label: "搜索查重记录上限", type: "number", min: 100, max: 10000, hint: "标签/画师搜索换一批时记住已展示漫画 ID 的最大条数，默认 3000，超出丢最旧。" },
   { key: "image_threshold", label: "图片模式询问阈值", type: "number", min: 1, hint: "图片模式下超过该页数先询问格式。" },
   { key: "images_per_message", label: "每条消息图片数", type: "number", min: 1, hint: "图片模式下每条消息最多附带的图片。" },
-  { key: "read_batch_pages", label: "在线阅读每批页数", type: "number", min: 1, hint: "suwayomi_read 每次翻页发送的图片数量。" },
+  { key: "read_batch_pages", label: "在线阅读默认每批发送页数", type: "number", min: 1, max: 20, hint: "默认 12 页。QQ 私聊和群聊都将整批图片合并为一条转发消息。" },
   { key: "suwayomi_auth_mode", label: "认证方式", type: "select", options: ["none", "basic", "jwt"], hint: "none 不认证；basic 用 Basic；jwt 用 Token 登录。" },
   { key: "suwayomi_auth_username", label: "认证用户名", type: "text", hint: "Basic 与 JWT 自动登录使用。" },
   { key: "suwayomi_auth_password", label: "认证密码", type: "password", secret: true, setFlag: "suwayomi_auth_password_set", hint: "已保存时留空保持不变。" },

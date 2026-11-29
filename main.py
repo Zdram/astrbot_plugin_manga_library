@@ -20,9 +20,9 @@ from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from astrbot.api import logger
-from astrbot.api.event import MessageEventResult
+from astrbot.api.event import AstrMessageEvent, MessageEventResult
 from astrbot.api.message_components import File as AstrFile
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import Image, Node, Nodes, Plain
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult
@@ -270,9 +270,10 @@ def _coerce_dashboard_value(key: str, value: Any) -> Any:
         return str(value or "").strip().lower() in ("1", "true", "yes", "on")
     if field_type == "int":
         try:
-            return int(value)
-        except (TypeError, ValueError):
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
             return _CONF_DEFAULTS[key]
+        return max(1, min(20, number)) if key == "read_batch_pages" else number
     if field_type == "string":
         text = str(value or "")
         return text if key in _DASHBOARD_SECRET_KEYS else text.strip()
@@ -3468,10 +3469,10 @@ async def _send_images(
     per_message: int,
     total_pages: int | None = None,
     page_offset: int = 0,
-) -> None:
+) -> bool:
     ctx = _plugin_context
     if not ctx or not session:
-        return
+        return False
     total = len(page_paths)
     chapter_total = total_pages if total_pages is not None else total
     for start in range(0, total, per_message):
@@ -3487,7 +3488,9 @@ async def _send_images(
             result.chain.append(Plain(f"{title}｜共 {chapter_total} 页"))
         for p in batch:
             result.chain.append(Image.fromFileSystem(str(p)))
-        await ctx.send_message(session, result)
+        if await ctx.send_message(session, result) is False:
+            return False
+    return True
 
 
 def _parse_chapter_numbers(text: str, total: int) -> list[dict]:
@@ -3642,47 +3645,83 @@ def _save_reading_session(session: str, state: dict) -> None:
         _reading_sessions.pop(next(iter(_reading_sessions)))
 
 
-async def _send_reading_batch(session: str, state: dict) -> str:
+async def _send_reading_batch(
+    session: str,
+    state: dict,
+    forward_event: AstrMessageEvent | None,
+    *,
+    end_before: int | None = None,
+) -> str:
     page_urls = state.get("page_urls") or []
     total = len(page_urls)
     if not total:
         return "当前章节没有可用的页面。"
     start = int(state.get("page_cursor") or 0)
     batch_size = max(1, int(state.get("batch_size") or 1))
-    end = min(start + batch_size, total)
+    end = min(start + batch_size, total if end_before is None else end_before)
     selected = page_urls[start:end]
     if not selected:
         return "已经没有更多页面了。"
     chapter = state.get("chapter") or {}
     manga = state.get("manga") or {}
-    stamp = f"{time.time():.3f}".replace(".", "")
     work_dir = (
-        _data_dir() / "read" / f"{manga.get('id')}_{chapter.get('id')}_{start}_{stamp}"
+        _data_dir()
+        / "read"
+        / f"{manga.get('id')}_{chapter.get('id')}_{start}_{uuid4().hex}"
     )
     work_dir.mkdir(parents=True, exist_ok=True)
     local_pages: list[Path] = []
     try:
-        local_pages = await asyncio.to_thread(_download_pages, selected, work_dir)
+        try:
+            local_pages = await asyncio.to_thread(_download_pages, selected, work_dir)
+        except Exception as exc:
+            logger.warning("Suwayomi reading batch download failed: %s", exc)
+            return "当前批次的页面下载失败，请稍后重试。"
         if not local_pages:
             return "当前批次的页面下载失败，请稍后重试。"
         title = f"《{manga.get('title') or '未命名漫画'}》{_chapter_label(chapter, 0)}"
-        per_message = min(batch_size, max(1, int(_cfg("images_per_message", 5) or 5)))
-        await _send_images(
-            session,
-            title,
-            local_pages,
-            per_message,
-            total_pages=total,
-            page_offset=start,
-        )
-        shown = len(local_pages)
-        return f"当前显示第 {start + 1}-{start + shown} 页 / 共 {total} 页"
+        shown_end = start + len(local_pages)
+        position = f"第 {start + 1}–{shown_end} 页 / 共 {total} 页"
+        try:
+            if forward_event is not None:
+                sender = {"name": "漫画图书馆", "uin": forward_event.get_self_id()}
+                next_action = "下一页" if shown_end < total else "下一话"
+                nodes = [
+                    Node(
+                        content=[
+                            Plain(f"{title}\n{position}\n回复「{next_action}」继续。")
+                        ],
+                        **sender,
+                    )
+                ]
+                nodes.extend(
+                    Node(content=[Image.fromFileSystem(str(path))], **sender)
+                    for path in local_pages
+                )
+                await forward_event.send(MessageEventResult(chain=[Nodes(nodes)]))
+            else:
+                per_message = max(1, int(_cfg("images_per_message", 5) or 5))
+                if not await _send_images(
+                    session, title, local_pages, per_message, total, start
+                ):
+                    return "当前批次发送失败，阅读进度已保留，请稍后重试。"
+        except Exception as exc:
+            logger.warning("Suwayomi reading batch delivery failed: %s", exc)
+            mode = "合并转发" if forward_event is not None else "图片"
+            return f"当前批次{mode}发送失败，阅读进度已保留，请稍后重试。"
+        state["page_end"] = shown_end
+        _save_reading_session(session, state)
+        if forward_event is not None:
+            return f"已合并转发{title}，{position}。"
+        return f"{title}，当前显示{position}。"
     finally:
         _cleanup_paths(local_pages)
         _cleanup_paths([work_dir])
 
 
-async def _switch_reading_chapter(session: str, state: dict) -> str:
+async def _switch_reading_chapter(
+    session: str, state: dict, forward_event: AstrMessageEvent | None
+) -> str:
     chapter = state.get("chapter") or {}
     try:
         page_urls = await asyncio.to_thread(_ensure_chapter_pages, chapter.get("id"))
@@ -3697,8 +3736,7 @@ async def _switch_reading_chapter(session: str, state: dict) -> str:
         )
     state["page_urls"] = page_urls
     state["page_cursor"] = 0
-    info = await _send_reading_batch(session, state)
-    return f"已切换到{_chapter_label(chapter, 0)}，{info}"
+    return await _send_reading_batch(session, state, forward_event)
 
 
 @pydantic_dataclass
@@ -4442,6 +4480,7 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "在线阅读用户从 suwayomi_search 候选里选中的漫画：按批次发送当前章节的页面图片，"
         "并记住会话进度，支持下一页、上一页、下一话、上一话。"
+        "QQ 私聊和群聊每批发一条合并转发，转发内含页码和继续阅读提示，成功后简短确认即可。"
         "用户说“在线阅读/打开看”时用 action=open 并填 search_index=编号；"
         "若用户已列过章节并指定第几话，可再填 chapter_index。"
         "继续阅读时按用户要求填 action=next_page/prev_page/next_chapter/prev_chapter；"
@@ -4473,7 +4512,7 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
                 },
                 "batch_size": {
                     "type": "integer",
-                    "description": "可选，每批发送多少页；默认取插件配置 read_batch_pages（5）。",
+                    "description": "可选，临时指定本次发送页数（1–20）；省略时用插件里的在线阅读默认每批发送页数。",
                 },
             },
             "required": ["action"],
@@ -4483,7 +4522,8 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
     async def call(
         self, context: ContextWrapper[AstrAgentContext], **kwargs
     ) -> ToolExecResult:
-        session = _session_umo(_event_from_context(context))
+        event = _event_from_context(context)
+        session = _session_umo(event)
         if not session:
             return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
         action = (kwargs.get("action") or "").strip().lower()
@@ -4495,10 +4535,17 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
             "prev_chapter",
         ):
             return "suwayomi_read 的 action 只支持 open、next_page、prev_page、next_chapter、prev_chapter。"
-        batch_size = max(
-            1,
-            min(20, int(kwargs.get("batch_size") or _cfg("read_batch_pages", 5) or 5)),
-        )
+        default_batch_size = _CONF_DEFAULTS["read_batch_pages"]
+        try:
+            batch_size = int(
+                kwargs.get("batch_size")
+                or _cfg("read_batch_pages", default_batch_size)
+                or default_batch_size
+            )
+        except (TypeError, ValueError, OverflowError):
+            batch_size = default_batch_size
+        batch_size = max(1, min(20, batch_size))
+        forward_event = event if event.get_platform_name() == "aiocqhttp" else None
 
         if action == "open":
             search_index = kwargs.get("search_index")
@@ -4556,31 +4603,31 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
                 "page_cursor": 0,
                 "batch_size": batch_size,
             }
-            _save_reading_session(session, state)
-            info = await _send_reading_batch(session, state)
-            return f"已打开《{manga.get('title') or '未命名漫画'}》{_chapter_label(chapter, 0)}，{info}"
+            return await _send_reading_batch(session, state, forward_event)
 
         state = _reading_sessions.get(session)
         if not state:
             return "当前没有正在阅读的漫画，请先用 suwayomi_read 的 action=open 打开。"
-        state["batch_size"] = batch_size
+        current = state["page_cursor"]
+        previous_end = state.get("page_end", current + state["batch_size"])
+        state = {**state, "batch_size": batch_size}
         page_urls = state.get("page_urls") or []
         total = len(page_urls)
 
         if action == "next_page":
-            next_start = int(state.get("page_cursor") or 0) + batch_size
-            if next_start >= total:
+            if previous_end >= total:
                 return "已经是最后一页了。"
-            state["page_cursor"] = next_start
-            return await _send_reading_batch(session, state)
+            state["page_cursor"] = previous_end
+            return await _send_reading_batch(session, state, forward_event)
 
         if action == "prev_page":
-            current = int(state.get("page_cursor") or 0)
             prev_start = max(0, current - batch_size)
             if prev_start == current:
                 return "已经是第一页了。"
             state["page_cursor"] = prev_start
-            return await _send_reading_batch(session, state)
+            return await _send_reading_batch(
+                session, state, forward_event, end_before=current
+            )
 
         order = state.get("order") or _reading_chapter_order(
             state.get("chapters") or []
@@ -4623,7 +4670,7 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
             if current_pos <= 0:
                 return "已经是第一话。"
             state["chapter"] = order[current_pos - 1]
-        return await _switch_reading_chapter(session, state)
+        return await _switch_reading_chapter(session, state, forward_event)
 
 
 @pydantic_dataclass

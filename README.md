@@ -11,7 +11,7 @@
 在聊天里搜漫画、看热榜、在线读、下章节、追更新 —— 由你自己的 Suwayomi 驱动的 AstrBot 漫画插件
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-1b5e4a?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
-[![Version](https://img.shields.io/badge/version-v1.4.5-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
+[![Version](https://img.shields.io/badge/version-v1.4.6-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Suwayomi](https://img.shields.io/badge/backend-Suwayomi--Server-6b4fbb?style=flat-square)](https://github.com/Suwayomi/Suwayomi-Server)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
@@ -116,7 +116,7 @@
 - 首次打开和每次翻页最多发两页，编号跨页连续
 
 **阅读与下载**
-- 在线阅读默认每批 5 页
+- 在线阅读默认每批 12 页，可在「阅读与下载」调整为 1–20 页。QQ 私聊和群聊每批发送一条合并转发，点开后按顺序查看图片
 - 图片模式下，章节超过 15 页会先问你：继续发图、转 PDF，还是转 ZIP
 - 多章节下载默认合并为一个 PDF（ZIP 按章节分目录）
 
@@ -183,7 +183,7 @@
 | `download_format` | `pdf` | 默认格式：`pdf` / `zip` / `image` |
 | `image_threshold` | `15` | 图片模式超过该页数时先询问 |
 | `images_per_message` | `5` | 图片模式每条消息的图片数 |
-| `read_batch_pages` | `5` | 在线阅读每批页数 |
+| `read_batch_pages` | `12` | 在线阅读默认每批发送页数，范围 1–20 |
 | `download_concurrency` | `4` | 页面下载并发数（上限 8） |
 | `batch_merge_default` | `true` | 多章节默认合并下载 |
 
