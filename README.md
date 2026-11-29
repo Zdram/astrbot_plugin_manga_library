@@ -11,7 +11,7 @@
 在聊天里搜漫画、看热榜、在线读、下章节、追更新 —— 由你自己的 Suwayomi 驱动的 AstrBot 漫画插件
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-1b5e4a?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
-[![Version](https://img.shields.io/badge/version-v1.4.4-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
+[![Version](https://img.shields.io/badge/version-v1.4.5-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Suwayomi](https://img.shields.io/badge/backend-Suwayomi--Server-6b4fbb?style=flat-square)](https://github.com/Suwayomi/Suwayomi-Server)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
@@ -80,7 +80,7 @@
 
 ### 4. 启用并开始使用
 
-给当前会话启用插件和对应的 LLM 工具，然后直接用自然语言跟 Bot 说话即可。想收到图片卡片的话，打开「卡片展示 → 使用漫画卡片」。
+给当前会话启用插件和对应的 LLM 工具，然后直接用自然语言跟 Bot 说话即可。漫画卡片默认开启，可在「卡片展示 → 使用漫画卡片」关闭。
 
 > [!NOTE]
 > 已在 **AstrBot 4.29.4 + Python 3.12** 下验证。卡片在本机绘制，需要可用的中日韩字体：Windows 可直接用系统字体，Linux 建议安装 Noto CJK。
@@ -123,6 +123,7 @@
 **卡片**
 - 每张搜索或书架卡片最多 6 部，长列表自动分页
 - 卡片绘制或发送失败时自动回退为文字
+- 查看书架或随机抽取时，关闭卡片会直接收到编号文字列表，也可以回复编号来阅读或下载
 
 </details>
 
@@ -197,7 +198,7 @@
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `result_cards_enabled` | `false` | 是否使用漫画卡片 |
+| `result_cards_enabled` | `true` | 是否使用漫画卡片 |
 | `card_badge_color` | `#f4efe6` | 卡片底色 |
 | `card_badge_text_color` | `#b93928` | 序号与强调色 |
 

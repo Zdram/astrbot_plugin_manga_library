@@ -100,7 +100,7 @@
     "description": "使用漫画卡片",
     "hint": "在本机绘制搜索结果、章节目录、书架和订阅卡片。卡片绘制或发送失败时回退到文字。",
     "type": "bool",
-    "default": false
+    "default": true
   },
   "card_badge_color": {
     "description": "卡片底色",

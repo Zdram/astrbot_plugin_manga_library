@@ -248,6 +248,10 @@ _CONF_DEFAULTS = {key: field["default"] for key, field in _CONFIG_SCHEMA.items()
 _DASHBOARD_SECRET_KEYS = frozenset({"suwayomi_auth_password", "suwayomi_auth_token"})
 
 
+def _result_cards_enabled() -> bool:
+    return _cfg_bool("result_cards_enabled", _CONF_DEFAULTS["result_cards_enabled"])
+
+
 def _load_dashboard_settings() -> None:
     global _dashboard_settings
     state = _read_state()
@@ -1644,35 +1648,6 @@ def _library_meta(manga: dict, include_creator: bool = False) -> str:
     return " · ".join(parts)
 
 
-def _list_library_mangas(show: int = 20, nodes: list | None = None) -> str:
-    """列出 Suwayomi 书架里的漫画（默认只显示前 20 部，避免刷屏）。"""
-    if nodes is None:
-        nodes = _fetch_library_mangas()
-    if not nodes:
-        return "书架是空的，还没有收藏任何漫画。"
-    total = len(nodes)
-    shown = nodes[: max(1, int(show or 20))]
-    lines = [f"书架共 {total} 部漫画（前 {len(shown)} 部）："]
-    for i, nd in enumerate(shown, 1):
-        lines.append(f"{i}. {nd.get('title') or '未命名漫画'}（id={nd.get('id')}）")
-    if total > len(shown):
-        lines.append(
-            f"…共 {total} 部。需要更多请说“换一批/再看更多”，"
-            "或说“随机抽一部/帮我从书架挑一部”让我随机抽。"
-        )
-    return "\n".join(lines)
-
-
-def _random_library_mangas(picked: list[dict], total: int) -> str:
-    lines = [f"从书架 {total} 部漫画里随机抽了 {len(picked)} 部："]
-    for i, manga in enumerate(picked, 1):
-        lines.append(
-            f"{i}. {manga.get('title') or '未命名漫画'}（id={manga.get('id')}）"
-        )
-    lines.append("想看哪部直接说“看第N部”或“下载第N部”。")
-    return "\n".join(lines)
-
-
 async def _send_library_card(
     session: str,
     nodes: list[dict],
@@ -2001,7 +1976,7 @@ async def _send_search_message(
     _remember_search_results(session, [result for _, result in entries])
     cover_slots = asyncio.Semaphore(4)
 
-    if _cfg_bool("result_cards_enabled", False):
+    if _result_cards_enabled():
 
         async def card_row(group: dict, result: dict) -> dict:
             async with cover_slots:
@@ -2751,7 +2726,7 @@ async def _show_chapter_directory(
     shown = str(first) if first == last else f"{first}–{last}"
     position = f"目录第 {shown} 页，共 {page_count} 页。"
     sent = False
-    if _cfg_bool("result_cards_enabled", False) and _plugin_context:
+    if _result_cards_enabled() and _plugin_context:
         pages = []
         offset = start
         for number in range(first, last + 1):
@@ -3095,7 +3070,7 @@ async def _send_tag_subscription_update(
     tag = str(sub.get("tag") or "")
     src = str(sub.get("source") or "")
     kind = "画师" if str(sub.get("kind") or "") == "artist" else "标签"
-    if _cfg_bool("result_cards_enabled", False):
+    if _result_cards_enabled():
         rows = [
             {
                 **manga,
@@ -3342,7 +3317,7 @@ async def _send_subscription_update(
         lines.append(
             f"{idx}. {_chapter_label(ch, idx - 1)} {name}（{cid_text}）｜{scan}"
         )
-    if _cfg_bool("result_cards_enabled", False):
+    if _result_cards_enabled():
         manga = dict(sub.get("manga") or {})
         manga.setdefault("title", title)
         manga.setdefault("source_label", sub.get("source_label") or "")
@@ -4792,7 +4767,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                         f"{kind_label}「{kw}」（{source_name}·{count} 部候选）"
                     )
                     card_results.append((kw, count, candidates))
-                if _cfg_bool("result_cards_enabled", False):
+                if _result_cards_enabled():
                     await _send_tag_subscribe_merged_card(
                         session, card_results, source_name, kind=kind
                     )
@@ -4830,7 +4805,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
             source_name = (kwargs.get("source") or "").strip() or _default_source_name()
 
             rows = []
-            cards_enabled = _cfg_bool("result_cards_enabled", False)
+            cards_enabled = _result_cards_enabled()
             ok_count = exists_count = fail_count = 0
             for name in names:
                 try:
@@ -4972,7 +4947,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                 )
             _persist_subscription(session, sub)
             count = len(_subscription_chapter_ids(sub))
-            if _cfg_bool("result_cards_enabled", False):
+            if _result_cards_enabled():
                 card_manga = dict(result or {})
                 _merge_manga_meta(card_manga, payload.get("manga") or {})
                 if not card_manga.get("source_label"):
@@ -5025,7 +5000,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
             tag_subs = _get_session_tag_subs(session)
             if not subs and not tag_subs:
                 return "当前还没有任何订阅（漫画或标签）。"
-            if _cfg_bool("result_cards_enabled", False):
+            if _result_cards_enabled():
                 sent_cards = []
                 valid_tag_subs = [sub for sub in tag_subs if isinstance(sub, dict)]
                 artist_subs = [
@@ -5209,6 +5184,8 @@ class SuwayomiLibraryTool(FunctionTool[AstrAgentContext]):
         "“看看书架/我收藏了什么/书架里有什么”用 action=list（默认只显示前 20 部并提示总数）；"
         "用户说“随机抽一部/随机来一部/帮我从书架挑一部/换个口味”用 action=random，"
         "count 可指定抽几部（默认 1）。"
+        "查看或随机抽取后，按工具返回的实际发送形式回复。"
+        "如果结果已直接发出，只需简短提示用户如何按编号选择。"
         "search_index 填候选编号（如 1,3,5，对应 suwayomi_search 结果的第几条），支持批量；"
         "也可以直接给 manga_id（数字 ID），多个用逗号/空格分隔。"
     )
@@ -5247,59 +5224,55 @@ class SuwayomiLibraryTool(FunctionTool[AstrAgentContext]):
         session = _session_umo(_event_from_context(context))
         if not session:
             return "无法确定发送目标，请确认这条消息来自受支持的消息平台。"
-        if action == "list":
+        if action in ("list", "random"):
+            random_pick = action == "random"
             try:
                 nodes = await asyncio.to_thread(_fetch_library_mangas)
                 if not nodes:
                     return "书架是空的，还没有收藏任何漫画。"
                 total = len(nodes)
-                shown = nodes[:20]
+                if random_pick:
+                    count = min(max(1, int(kwargs.get("count") or 1)), total)
+                    shown = random.sample(nodes, count)
+                    heading = "随机抽取"
+                    summary = f"从书架 {total} 部漫画里随机抽了 {count} 部"
+                else:
+                    shown = nodes[:20]
+                    heading = "我的书架"
+                    summary = f"书架共 {total} 部漫画（显示前 {len(shown)} 部）"
                 _remember_library_nodes(session, shown)
-                if _cfg_bool("result_cards_enabled", False):
-                    ok_card = await _send_library_card(
-                        session,
-                        shown,
-                        f"共 {total} 部（显示前 {len(shown)} 部）",
-                        "我的书架",
+
+                lines = [f"{summary}："]
+                lines.extend(
+                    f"{index}. {manga.get('title') or '未命名漫画'}（ID {manga.get('id')}）"
+                    for index, manga in enumerate(shown, 1)
+                )
+                lines.append("想看哪部，回复「看第 N 部」或「下载第 N 部」。")
+                if not random_pick and total > len(shown):
+                    lines.append("想换换口味，也可以说「从书架里随机抽几部」。")
+                listing = "\n".join(lines)
+
+                cards_enabled = _result_cards_enabled()
+                if cards_enabled and await _send_library_card(
+                    session, shown, summary, heading, show_creator=random_pick
+                ):
+                    return f"发送形式：图片卡片已直接发出。\n{listing}"
+
+                reason = "图片卡片发送未完成" if cards_enabled else "漫画卡片已关闭"
+                if ctx := _plugin_context:
+                    text = MessageEventResult().message(
+                        f"{reason}，以下是文字版。\n\n{listing}"
                     )
-                    if ok_card:
-                        return (
-                            f"已把书架前 {len(shown)} 部以卡片发出（共 {total} 部）。"
-                            "需要更多请说“换一批”，或说“随机抽一部”。"
-                        )
-                return _list_library_mangas(nodes=nodes)
+                    try:
+                        if await ctx.send_message(session, text) is not False:
+                            return f"发送形式：编号文字列表已直接发出（{reason}）。\n{listing}"
+                    except Exception as exc:
+                        logger.warning("Suwayomi library text delivery failed: %s", exc)
+                return f"{reason}。请在回复中直接展示以下编号文字列表。\n{listing}"
             except Exception as exc:
-                logger.exception("suwayomi: list library failed")
-                return f"读取书架失败：{exc}"
-        if action == "random":
-            try:
-                count = max(1, int(kwargs.get("count") or 1))
-                nodes = await asyncio.to_thread(_fetch_library_mangas)
-                if not nodes:
-                    return "书架是空的，还没有收藏任何漫画。"
-                count = min(count, len(nodes))
-                picked = random.sample(nodes, count)
-                _remember_library_nodes(session, picked)
-                if _cfg_bool("result_cards_enabled", False):
-                    ok_card = await _send_library_card(
-                        session,
-                        picked,
-                        f"从书架 {len(nodes)} 部里随机抽了 {count} 部",
-                        "随机抽取",
-                        show_creator=True,
-                    )
-                    if ok_card:
-                        lines = [f"已随机抽 {count} 部并以卡片发出："]
-                        for i, nd in enumerate(picked, 1):
-                            lines.append(f"{i}. {nd.get('title') or '未命名漫画'}")
-                        lines.append(
-                            "想看哪部说“第N部”或“下载第N部”（suwayomi_download 的 search_index=编号）。"
-                        )
-                        return "\n".join(lines)
-                return _random_library_mangas(picked, len(nodes))
-            except Exception as exc:
-                logger.exception("suwayomi: random library failed")
-                return f"随机抽取失败：{exc}"
+                logger.exception("Suwayomi library %s failed", action)
+                operation = "随机抽取" if random_pick else "读取书架"
+                return f"{operation}失败：{exc}"
         works = (kwargs.get("search_index") or "").strip()
         allow_id = False
         if not works:
