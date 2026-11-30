@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import hashlib
 import html
+import io
 import json
 import math
 import random
@@ -12,8 +15,10 @@ import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from PIL import Image as PILImage
 from pydantic import Field
@@ -64,8 +69,25 @@ _recent_chapters: dict[str, dict] = {}
 _pending_jobs: dict[str, dict] = {}
 _reading_sessions: dict[str, dict] = {}
 _subscription_lock = threading.RLock()
+_subscription_check_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 _search_state_lock = threading.Lock()
 _subscription_task: asyncio.Task | None = None
+# 管理面板：订阅检查状态（内存）与“立即检查”唤醒。
+_subscription_wakeup: asyncio.Event | None = None
+_subscription_loop_ref: asyncio.AbstractEventLoop | None = None
+_subscription_status: dict[str, Any] = {
+    "running": False,
+    "queued": False,
+    "last_started": None,
+    "last_finished": None,
+    "next_at": None,
+    "checked": 0,
+    "pushed": 0,
+    "error": "",
+}
+_PUSH_LOG_MAX = 20
 
 # 标签抓取池：每个“源/标签”最多保留 3 个池，跨会话按 LRU 淘汰。
 _TAG_POOL_PAGES = 5
@@ -211,6 +233,39 @@ def _badge_color() -> str:
 
 def _badge_text_color() -> str:
     return _card_color(_cfg("card_badge_text_color", RED), RED)
+
+
+_CARD_STYLE_NAMES = {"古典": "classic", "橱窗": "showcase", "classic": "classic", "showcase": "showcase"}
+_COVER_MODE_NAMES = {
+    "原色": "original",
+    "柔和": "soft",
+    "墨印": "ink",
+    "隐去": "hidden",
+    "original": "original",
+    "soft": "soft",
+    "ink": "ink",
+    "hidden": "hidden",
+}
+
+
+def _is_group_session(session: str | None) -> bool:
+    parts = str(session or "").split(":")
+    return len(parts) >= 3 and bool(re.search(r"group|guild|channel", parts[1], re.I))
+
+
+def _card_options(session: str | None = None, style: Any = None, cover_mode: Any = None) -> dict[str, str]:
+    """卡片样式与封面处理；群聊且开启“群聊隐去封面”时一律隐去封面。"""
+    style_name = _CARD_STYLE_NAMES.get(str(style or _cfg("card_style", "古典") or "").strip(), "classic")
+    mode = _COVER_MODE_NAMES.get(str(cover_mode or _cfg("card_cover_mode", "原色") or "").strip(), "original")
+    if (
+        session
+        and _is_group_session(session)
+        and _cfg_bool(
+            "card_hide_cover_in_group", _CONF_DEFAULTS["card_hide_cover_in_group"]
+        )
+    ):
+        mode = "hidden"
+    return {"style": style_name, "cover_mode": mode}
 
 
 def _data_dir() -> Path:
@@ -367,7 +422,10 @@ def _dashboard_save_settings(updates: dict, action: str = "") -> tuple[bool, str
     with _dashboard_lock:
         previous_connection = _connection_settings()
         if action in ("reset", "reset_defaults"):
-            _write_state({"dashboard_settings": {}})
+            state_patch = {"dashboard_settings": {}}
+            if action == "reset_defaults":
+                state_patch["default_source"] = None
+            _write_state(state_patch)
             _dashboard_settings = {}
             if action == "reset_defaults":
                 restored = _restore_plugin_config_defaults()
@@ -387,8 +445,15 @@ def _dashboard_save_settings(updates: dict, action: str = "") -> tuple[bool, str
             }
             if not cleaned:
                 return False, "没有可保存的配置项。"
+            if "card_style" in cleaned and cleaned["card_style"] not in _CARD_STYLE_NAMES:
+                return False, "无法识别卡片样式。"
+            if "card_cover_mode" in cleaned and cleaned["card_cover_mode"] not in _COVER_MODE_NAMES:
+                return False, "无法识别封面处理方式。"
             settings = {**_dashboard_settings, **cleaned}
-            _write_state({"dashboard_settings": settings})
+            state_patch = {"dashboard_settings": settings}
+            if "default_source" in cleaned:
+                state_patch["default_source"] = None
+            _write_state(state_patch)
             _dashboard_settings = settings
             synced = _sync_dashboard_to_plugin_config(cleaned)
             message = (
@@ -408,30 +473,43 @@ def _dashboard_status_snapshot() -> dict[str, Any]:
     error = ""
     latency_ms = None
     library_count = None
-    source_count = None
+    sources = None
     try:
         data = _gql(
             "query { mangas(condition: { inLibrary: true }, first: 0) { totalCount } }",
             timeout=max(15, _request_timeout()),
         )
         library_count = (data.get("data") or {}).get("mangas", {}).get("totalCount")
-        source_count = len(_fetch_sources(force=True))
+        sources = _source_order(force=True)
         connected = True
         latency_ms = round((time.time() - started) * 1000)
     except Exception as exc:
         error = str(exc)[:300]
+    configured = _configured_source()
+    selected = _find_source(configured, sources or [])
+    current = selected or next(iter(sources or []), None)
+    config = _dashboard_snapshot()
+    config["default_source"] = str(selected["id"]) if selected else configured
     return {
         "connected": connected,
         "error": error,
         "latency_ms": latency_ms,
         "suwayomi_url": _suwayomi_url(),
         "library_count": library_count,
-        "source_count": source_count,
+        "source_count": len(sources) if sources is not None else None,
+        "sources": (
+            [
+                {"id": str(source["id"]), "label": _source_label(source)}
+                for source in sources
+            ]
+            if sources is not None
+            else None
+        ),
         **_dashboard_subscription_snapshot(_load_subscriptions()),
         "pending_jobs": len(_pending_jobs),
         "reading_sessions": len(_reading_sessions),
-        "default_source": _default_source_name(),
-        "config": _dashboard_snapshot(),
+        "default_source": _source_label(current) if current else configured,
+        "config": config,
         "dashboard_overrides": sorted(_dashboard_settings.keys()),
     }
 
@@ -494,10 +572,14 @@ def _fetch_sources(force: bool = False) -> list[dict]:
         if not force and cached_at is not None and time.monotonic() - cached_at < 60:
             return _sources_cache["list"]
     data = _gql(
-        "query { sources { nodes { id displayName lang } } }",
+        "query { sources { nodes { id name displayName lang } } }",
         timeout=max(20, _request_timeout()),
     )
-    nodes = (data.get("data") or {}).get("sources", {}).get("nodes") or []
+    nodes = [
+        {**node, "id": str(node["id"])}
+        for node in (data.get("data") or {}).get("sources", {}).get("nodes") or []
+        if node and node.get("id") is not None
+    ]
     with _cache_lock:
         if generation == _cache_generation:
             _sources_cache.update(ts=time.monotonic(), list=nodes)
@@ -505,94 +587,86 @@ def _fetch_sources(force: bool = False) -> list[dict]:
 
 
 def _source_label(source: dict) -> str:
-    sid = str(source.get("id") or "")
+    sid = str(source.get("id", ""))
     for nice, known_id in _KNOWN_SOURCE_IDS.items():
         if sid == known_id:
             return nice
-    return str(source.get("displayName") or f"源{sid}")
+    return str(source.get("displayName") or source.get("name") or f"源{sid}")
 
 
-def _find_source(name_or_id: str) -> dict | None:
-    text = (name_or_id or "").strip()
+def _find_source(name_or_id: str, sources: list[dict] | None = None) -> dict | None:
+    text = (name_or_id or "").strip().casefold()
     if not text:
         return None
-    try:
+    if sources is None:
         sources = _fetch_sources()
-    except Exception:
-        sources = []
-    lowered = text.lower()
-    # 精确 id 优先
     for src in sources:
-        if str(src.get("id") or "") == text:
+        if str(src["id"]) == text:
             return src
-    # alias 匹配
-    best_key = None
     for nice, aliases in _SOURCE_ALIASES.items():
-        if any(a.lower() == lowered for a in aliases):
-            best_key = nice
+        aliases = {alias.casefold() for alias in aliases}
+        if text in aliases:
+            match = next(
+                (src for src in sources if str(src["id"]) == _KNOWN_SOURCE_IDS[nice]),
+                None,
+            )
+            if match:
+                return match
             break
-    if best_key:
-        known_id = _KNOWN_SOURCE_IDS.get(best_key)
-        for src in sources:
-            if str(src.get("id") or "") == known_id:
-                return src
-            if best_key == _source_label(src):
-                return src
-        if known_id:
-            return {"id": known_id, "displayName": best_key, "lang": "zh"}
-    # 包含匹配
-    for src in sources:
-        label = _source_label(src)
-        if (
-            text in label
-            or label.split(" (")[0] in text
-            or text in str(src.get("displayName") or "")
-        ):
-            return src
-    return None
+    else:
+        aliases = set()
+    exact = [
+        src
+        for src in sources
+        if text in (
+            _source_label(src).casefold(),
+            str(src.get("name") or "").casefold(),
+            str(src.get("displayName") or "").casefold(),
+        )
+    ]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    if aliases:
+        matches = [
+            src for src in sources if str(src.get("name") or "").casefold() in aliases
+        ]
+        return matches[0] if len(matches) == 1 else None
+    if re.fullmatch(r"-?[0-9]+", text):
+        return None
+    matches = [src for src in sources if text in _source_label(src).casefold()]
+    return matches[0] if len(matches) == 1 else None
 
 
-def _default_source_name() -> str:
+def _configured_source() -> str:
     state = _read_state()
     return (
-        (state.get("default_source") or "").strip()
+        str(state.get("default_source") or "").strip()
         or str(_cfg("default_source", "禁漫天堂")).strip()
         or "禁漫天堂"
     )
 
 
-def _source_order() -> list[dict]:
-    names = ["禁漫天堂", "哔咔漫画", "拷贝漫画"]
-    by_id = {}
+def _default_source_name() -> str:
+    configured = _configured_source()
     try:
-        for src in _fetch_sources():
-            by_id[str(src.get("id") or "")] = src
+        sources = _source_order()
     except Exception:
-        by_id = {}
-    result = []
-    for nice in names:
-        known_id = _KNOWN_SOURCE_IDS.get(nice)
-        if known_id and known_id in by_id:
-            result.append(by_id[known_id])
-        else:
-            result.append({"id": known_id, "displayName": nice, "lang": "zh"})
-    # 补上其它非本地源，保持稳定顺序
-    # E-Hentai 等扩展会在 Suwayomi 注册多个语言变体（displayName 如 "E-Hentai (EN)"），
-    # 这里按 displayName 去掉 “（语言） ” 后缀做基底去重，只保留第一个变体，避免全局搜索重复抓 17 个源。
-    seen = {str(s.get("id") or "") for s in result}
-    seen_bases = {str(s.get("displayName") or "").split(" (")[0] for s in result}
-    for src in by_id.values():
-        sid = str(src.get("id") or "")
-        if sid in seen or sid == "0":
-            continue
-        disp = str(src.get("displayName") or "")
-        base = disp.split(" (")[0]
-        if base in seen_bases and disp != base:
-            continue
-        result.append(src)
-        seen.add(sid)
-        seen_bases.add(base)
-    return result
+        return configured
+    source = _find_source(configured, sources) or next(iter(sources), None)
+    if source is None:
+        return configured
+    label = _source_label(source)
+    return label if _find_source(label, sources) == source else str(source["id"])
+
+
+def _source_order(force: bool = False) -> list[dict]:
+    priority = {sid: index for index, sid in enumerate(_KNOWN_SOURCE_IDS.values())}
+    other = len(priority)
+    priority["0"] = other + 1
+    return sorted(
+        _fetch_sources(force),
+        key=lambda source: priority.get(str(source["id"]), other),
+    )
 
 
 def _normalize_jm_keyword(keyword: str) -> str | None:
@@ -1407,19 +1481,19 @@ def _pick_first_chapter(chapters: list[dict]) -> dict:
     return best
 
 
+def _chapter_number(chapter: dict) -> float | None:
+    try:
+        number = float(chapter.get("chapterNumber"))
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 def _chapter_label(chapter: dict, index: int) -> str:
-    num = chapter.get("chapterNumber")
-    if num is not None and str(num).strip() not in ("", "-1", "-1.0"):
-        try:
-            fnum = float(num)
-            if fnum == int(fnum):
-                num = int(fnum)
-            else:
-                num = fnum
-        except (TypeError, ValueError):
-            pass
-        return f"第{num}话"
-    return f"第{index + 1}话"
+    number = _chapter_number(chapter)
+    if number is None:
+        return f"第{index + 1}话"
+    return f"第{int(number) if number.is_integer() else number}话"
 
 
 def _sanitize_filename(name: str, max_len: int = 80) -> str:
@@ -1747,12 +1821,16 @@ async def _send_drawn_cards(
     ctx = _plugin_context
     if not ctx or not session:
         return False
+    card_options = _card_options(
+        session, options.pop("style", None), options.pop("cover_mode", None)
+    )
     try:
         images = await asyncio.to_thread(
             renderer,
             *args,
             background=_badge_color(),
             number_color=_badge_text_color(),
+            **card_options,
             **options,
         )
         if not images:
@@ -1778,9 +1856,10 @@ async def _send_collection_cards(
         return False
 
     slots = asyncio.Semaphore(4)
+    show_covers = _card_options(session)["cover_mode"] != "hidden"
 
     async def load_cover(row: dict) -> dict:
-        if not (row.get("thumbnailUrl") or row.get("thumbnail_url")):
+        if not show_covers or not (row.get("thumbnailUrl") or row.get("thumbnail_url")):
             return row
         async with slots:
             return {**row, "cover": await asyncio.to_thread(_cover_bytes, row)}
@@ -1826,7 +1905,11 @@ async def _send_subscription_notice(
         "status": _status_text(str(manga.get("status") or "UNKNOWN")),
         "tags": _normalize_genre(manga.get("genre")),
         "synopsis": _clean_description_multiline(manga.get("description")),
-        "cover": await asyncio.to_thread(_cover_bytes, manga),
+        "cover": (
+            await asyncio.to_thread(_cover_bytes, manga)
+            if _card_options(session)["cover_mode"] != "hidden"
+            else None
+        ),
     }
     return await _send_drawn_cards(
         session, render_subscription_notice, heading, summary, item, chapters
@@ -1976,12 +2059,15 @@ async def _send_search_message(
         return
     _remember_search_results(session, [result for _, result in entries])
     cover_slots = asyncio.Semaphore(4)
+    show_covers = _card_options(session)["cover_mode"] != "hidden"
 
     if _result_cards_enabled():
 
         async def card_row(group: dict, result: dict) -> dict:
-            async with cover_slots:
-                cover = await asyncio.to_thread(_cover_bytes, result)
+            cover = None
+            if show_covers:
+                async with cover_slots:
+                    cover = await asyncio.to_thread(_cover_bytes, result)
             source = str(result.get("source_label") or "未知源")
             if source_note := group.get("source_note"):
                 source += source_note
@@ -2023,6 +2109,8 @@ async def _send_search_message(
     try:
         thumbnails = iter(
             await asyncio.gather(*(load_thumbnail(result) for _, result in entries))
+            if show_covers
+            else [None] * len(entries)
         )
         chain = []
         index = 0
@@ -2638,8 +2726,23 @@ def _format_search_return(
     )
 
 
+def _chapter_count_label(chapters: list[dict], total: int) -> str:
+    records = f"{total} 条记录"
+    if not chapters or len(chapters) != total:
+        return records
+    numbers = {_chapter_number(chapter) for chapter in chapters}
+    has_unnumbered = None in numbers
+    numbers.discard(None)
+    if not numbers:
+        return records
+    numbered = f"{len(numbers)} 话"
+    if has_unnumbered:
+        numbered += "（已编号）"
+    return f"{numbered} · {records}" if len(numbers) != total else numbered
+
+
 def _format_chapters(
-    manga: dict, chapters: list[dict], first_index: int, total: int
+    manga: dict, chapters: list[dict], first_index: int, total: int, count_label: str
 ) -> str:
     eh = _is_eh_label(manga.get("source_label"))
     title = manga.get("title") or "未命名"
@@ -2651,23 +2754,43 @@ def _format_chapters(
         cid = chapter.get("id")
         return f"漫画《{title}》共 1 话（{name}）{suffix}\n1. {name}（id={cid if cid is not None else '?'}）"
 
-    unit = "页" if eh else "个章节"
-    lines = [f"漫画《{title}》共 {total} {unit}："]
-    for i, ch in enumerate(chapters, first_index):
-        name = (ch.get("name") or "").strip()
-        cid = ch.get("id")
+    summary = f"{total} 页" if eh else count_label
+    lines = [f"漫画《{title}》共 {summary}："]
+    for ch, row in zip(chapters, _chapter_card_rows(chapters, first_index - 1)):
+        index, cid = row["index"], row["id"]
         cid_text = f"id={cid}" if cid is not None else "id=?"
         if eh:
-            lines.append(f"{i}. {name}（{cid_text}）")
+            name = (ch.get("name") or "").strip()
+            lines.append(f"{index}. {name}（{cid_text}）")
             continue
-        label = _chapter_label(ch, i - 1)
-        scan = (ch.get("scanlator") or "").strip() or "无字幕组"
+        scan = row["version"] or "无字幕组"
         pc = ch.get("pageCount")
         pc_text = (
             f"{int(pc)} 页" if isinstance(pc, (int, float)) and pc >= 0 else "页数未知"
         )
-        lines.append(f"{i}. {label} {name}（{cid_text}） ｜ {scan} ｜ {pc_text}")
+        lines.append(f"{index}. {row['label']}（{cid_text}） ｜ {scan} ｜ {pc_text}")
     return "\n".join(lines)
+
+
+def _chapter_card_rows(chapters: list[dict], start: int = 0) -> list[dict]:
+    rows = []
+    for index, chapter in enumerate(chapters, start + 1):
+        name = str(chapter.get("name") or "").strip()
+        if not name:
+            name = (
+                _chapter_label(chapter, index - 1)
+                if _chapter_number(chapter) is not None
+                else "未命名章节"
+            )
+        rows.append(
+            {
+                "index": index,
+                "label": name,
+                "id": chapter.get("id"),
+                "version": str(chapter.get("scanlator") or "").strip(),
+            }
+        )
+    return rows
 
 
 async def _show_chapter_directory(
@@ -2726,6 +2849,7 @@ async def _show_chapter_directory(
     }
     shown = str(first) if first == last else f"{first}–{last}"
     position = f"目录第 {shown} 页，共 {page_count} 页。"
+    count_label = _chapter_count_label(chapters, total)
     sent = False
     if _result_cards_enabled() and _plugin_context:
         pages = []
@@ -2737,35 +2861,28 @@ async def _show_chapter_directory(
                 else CHAPTER_CONTINUATION_PAGE_SIZE
             )
             page_end = min(end, offset + page_size)
-            entries = []
-            for index, chapter in enumerate(chapters[offset:page_end], offset + 1):
-                label = _chapter_label(chapter, index - 1)
-                name = str(chapter.get("name") or "").strip()
-                entries.append(
-                    {
-                        "index": index,
-                        "label": f"{label}  {name}"
-                        if name and name != label
-                        else label,
-                        "id": chapter.get("id"),
-                        "version": str(chapter.get("scanlator") or "").strip(),
-                    }
-                )
-            pages.append((number, entries))
+            pages.append(
+                (number, _chapter_card_rows(chapters[offset:page_end], offset))
+            )
             offset = page_end
         work = {}
         if first == 1:
-            if "directory_cover" not in state:
+            show_cover = _card_options(session)["cover_mode"] != "hidden"
+            if show_cover and "directory_cover" not in state:
                 state["directory_cover"] = await asyncio.to_thread(_cover_bytes, manga)
-            count_label = f"{total} 条"
+            card_count = count_label
             if _is_eh_label(manga.get("source_label")):
                 count = _eh_pages(manga)
-                count_label = f"{count} 页" if count is not None else ""
+                card_count = f"{count} 页" if count is not None else ""
+            status = str(manga.get("status") or "").upper()
             work = {
                 **manga,
-                "cover": state["directory_cover"],
+                "cover": state.get("directory_cover") if show_cover else None,
+                "status": _status_text(status)
+                if status in _STATUS_EMOJI and status != "UNKNOWN"
+                else "",
                 "tags": _normalize_genre(manga.get("genre")),
-                "count_label": count_label,
+                "count_label": card_count,
             }
         sent = await _send_drawn_cards(
             session, render_chapter_cards, work, pages, page_count
@@ -2775,7 +2892,10 @@ async def _show_chapter_directory(
     if sent:
         return f"已发送《{manga.get('title') or '未命名'}》{position} 用户可按目录全局编号或 ID 选择章节。"
     hint = "回复「目录下一页」继续查看。\n" if last < page_count else ""
-    return f"{position}\n{hint}{_format_chapters(manga, chapters[start:end], start + 1, total)}"
+    directory = _format_chapters(
+        manga, chapters[start:end], start + 1, total, count_label
+    )
+    return f"{position}\n{hint}{directory}"
 
 
 def _find_chapter_by_id(chapters: list[dict], chapter_id: Any) -> dict | None:
@@ -2808,7 +2928,7 @@ def _get_session_subscriptions(session: str) -> list[dict]:
 
 
 def _persist_subscription(
-    session: str, sub: dict, previous_ids: set[str] | None = None
+    session: str, sub: dict, *, previous: dict | None = None
 ) -> bool:
     with _subscription_lock:
         data = _load_subscriptions()
@@ -2816,15 +2936,12 @@ def _persist_subscription(
         for i, item in enumerate(subs):
             if str(item.get("manga_id")) != str(sub.get("manga_id")):
                 continue
-            if (
-                previous_ids is not None
-                and _subscription_chapter_ids(item) != previous_ids
-            ):
+            if previous is not None and item != previous:
                 return False
             subs[i] = sub
             break
         else:
-            if previous_ids is not None:
+            if previous is not None:
                 return False
             subs.append(sub)
         data[session] = subs
@@ -2858,7 +2975,7 @@ def _remove_work_subscriptions(session: str, manga_ids: set[str]) -> dict[str, d
 def _find_subscription(session: str, manga_id: Any) -> dict | None:
     target = str(manga_id)
     for sub in _get_session_subscriptions(session):
-        if str(sub.get("manga_id")) == target:
+        if isinstance(sub, dict) and str(sub.get("manga_id")) == target:
             return sub
     return None
 
@@ -3032,8 +3149,7 @@ def _subscribe_artist(
     return sub, len(candidates), candidates
 
 
-def _check_tag_subscription(session: str, sub: dict) -> list[dict]:
-    """检查标签订阅：返回本次新出现的作品，并把本次候选并入已见。"""
+def _new_tag_results(sub: dict) -> list[dict]:
     keyword = str(sub.get("tag") or "").strip()
     if not keyword:
         return []
@@ -3050,24 +3166,49 @@ def _check_tag_subscription(session: str, sub: dict) -> list[dict]:
             continue
         seen.add(ident)
         new.append(dict(r))
-    if new:
+    return new
+
+
+async def _check_tag_subscription(session: str, sub: dict) -> tuple[list[dict], bool]:
+    key = _tag_sub_key(sub)
+    async with _subscription_check_locks.setdefault(
+        (session, "tag", key), asyncio.Lock()
+    ):
+        saved = await asyncio.to_thread(_get_session_tag_subs, session)
+        current = next(
+            (
+                item
+                for item in saved
+                if isinstance(item, dict) and _tag_sub_key(item) == key
+            ),
+            None,
+        )
+        if current is None:
+            return [], False
+        new = await asyncio.to_thread(_new_tag_results, current)
+        if not new:
+            return [], False
+        if current not in await asyncio.to_thread(_get_session_tag_subs, session):
+            return [], False
+        seen = dict.fromkeys(str(item) for item in current.get("seen_ids") or [])
+        seen.update(dict.fromkeys(_result_identity(item) for item in new))
         updated = {
-            **sub,
-            "seen_ids": sorted(seen)[-_seen_ids_max() :],
+            **current,
+            "seen_ids": list(seen)[-_seen_ids_max() :],
             "updated_at": time.time(),
         }
-        if not _persist_tag_sub(session, updated, previous=sub):
-            return []
-        sub.update(updated)
-    return new
+        kind = "artist" if current.get("kind") == "artist" else "tag"
+        return new, await _deliver_subscription_update(
+            session, current, updated, new, kind
+        )
 
 
 async def _send_tag_subscription_update(
     session: str, sub: dict, new_results: list[dict]
-) -> None:
+) -> bool:
     ctx = _plugin_context
     if not ctx or not session or not new_results:
-        return
+        return False
     tag = str(sub.get("tag") or "")
     src = str(sub.get("source") or "")
     kind = "画师" if str(sub.get("kind") or "") == "artist" else "标签"
@@ -3087,7 +3228,7 @@ async def _send_tag_subscription_update(
         if await _send_collection_cards(
             session, "订阅更新", "发现新作品", summary, rows
         ):
-            return
+            return True
     lines = [f"{kind}订阅《{tag}》（来源：{src}）发现 {len(new_results)} 部新作品："]
     for idx, r in enumerate(new_results[:20], 1):
         title = (r.get("title") or "").strip()
@@ -3096,7 +3237,7 @@ async def _send_tag_subscription_update(
         lines.append(f"…共 {len(new_results)} 部，可回复“订阅这部”或让我搜索。")
     result = MessageEventResult()
     result.chain.append(Plain("\n".join(lines)))
-    await ctx.send_message(session, result)
+    return await ctx.send_message(session, result)
 
 
 async def _send_tag_subscribe_merged_card(
@@ -3252,62 +3393,80 @@ def _format_tag_subs(tag_subs: list[dict]) -> str:
 async def _check_subscription(
     session: str,
     sub: dict,
-    allow_full: bool = False,
     round_payloads: dict[int, dict | None] | None = None,
-) -> list[dict]:
+    *,
+    push: bool = True,
+) -> tuple[list[dict], bool]:
     manga_id = _subscription_manga_id(sub)
     if manga_id is None:
-        return []
-    if round_payloads is not None and manga_id in round_payloads:
-        payload = round_payloads[manga_id]
-    else:
-        try:
-            payload = await asyncio.to_thread(
-                _fetch_manga_and_chapters, manga_id, False
-            )
-        except Exception as exc:
-            logger.warning(
-                "Suwayomi subscription check for %s failed: %s", manga_id, exc
-            )
-            payload = None
-        if round_payloads is not None:
-            round_payloads[manga_id] = payload
-    if payload is None:
-        return []
+        return [], False
+    key = (session, "work", str(manga_id))
+    async with _subscription_check_locks.setdefault(key, asyncio.Lock()):
+        current = await asyncio.to_thread(_find_subscription, session, sub["manga_id"])
+        if current is None:
+            return [], False
+        if round_payloads is not None and manga_id in round_payloads:
+            payload = round_payloads[manga_id]
+        else:
+            try:
+                payload = await asyncio.to_thread(
+                    _fetch_manga_and_chapters, manga_id, False
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Suwayomi subscription check for %s failed: %s", manga_id, exc
+                )
+                payload = None
+            if round_payloads is not None:
+                round_payloads[manga_id] = payload
+        if payload is None:
+            return [], False
 
-    chapters = payload["chapters"]
-    old_ids = _subscription_chapter_ids(sub)
-    current_ids = {str(c["id"]) for c in chapters if c.get("id") is not None}
-    if current_ids == old_ids:
-        return []
-    manga = payload["manga"]
-    if manga:
-        sub["manga"] = {**manga, "source_label": sub.get("source_label") or ""}
-    sub["title"] = sub.get("title") or manga.get("title") or f"漫画 {manga_id}"
-    _set_subscription_chapter_ids(sub, current_ids)
-    if not await asyncio.to_thread(_persist_subscription, session, sub, old_ids):
-        return []
-    if not old_ids and not allow_full:
-        return []
-
-    new_chapters = [
-        chapter
-        for chapter in chapters
-        if chapter.get("id") is not None and str(chapter["id"]) not in old_ids
-    ]
-    ordered = sorted(
-        enumerate(new_chapters),
-        key=lambda t: _chapter_sort_key(t[1], t[0]),
-    )
-    return [chapter for _, chapter in ordered]
+        checked_ids = _subscription_chapter_ids(current)
+        new_chapters = [
+            chapter
+            for chapter in payload["chapters"]
+            if chapter.get("id") is not None and str(chapter["id"]) not in checked_ids
+        ]
+        if not new_chapters or not push:
+            return new_chapters, False
+        if (
+            await asyncio.to_thread(_find_subscription, session, sub["manga_id"])
+            != current
+        ):
+            return [], False
+        new_chapters = [
+            chapter
+            for _, chapter in sorted(
+                enumerate(new_chapters),
+                key=lambda item: _chapter_sort_key(item[1], item[0]),
+            )
+        ]
+        manga = payload["manga"]
+        updated = {
+            **current,
+            "title": current.get("title") or manga.get("title") or f"漫画 {manga_id}",
+        }
+        if manga:
+            updated["manga"] = {
+                **manga,
+                "source_label": current.get("source_label") or "",
+            }
+        _set_subscription_chapter_ids(
+            updated, checked_ids | {str(chapter["id"]) for chapter in new_chapters}
+        )
+        delivered = await _deliver_subscription_update(
+            session, current, updated, new_chapters, "work"
+        )
+        return new_chapters, delivered
 
 
 async def _send_subscription_update(
     session: str, sub: dict, new_chapters: list[dict]
-) -> None:
+) -> bool:
     ctx = _plugin_context
     if not ctx or not session or not new_chapters:
-        return
+        return False
     title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
     lines = [f"订阅更新：《{title}》新增 {len(new_chapters)} 个章节："]
     for idx, ch in enumerate(new_chapters, 1):
@@ -3336,10 +3495,51 @@ async def _send_subscription_update(
         if await _send_subscription_notice(
             session, "章节更新", summary, manga, tuple(chapter_labels)
         ):
-            return
+            return True
     result = MessageEventResult()
     result.chain.append(Plain("\n".join(lines)))
-    await ctx.send_message(session, result)
+    return await ctx.send_message(session, result)
+
+
+async def _deliver_subscription_update(
+    session: str, current: dict, updated: dict, changes: list[dict], kind: str
+) -> bool:
+    if kind == "work":
+        send = _send_subscription_update
+        persist = _persist_subscription
+        title = str(updated["title"])
+        items = [_chapter_label(chapter, i) for i, chapter in enumerate(changes)]
+    else:
+        send = _send_tag_subscription_update
+        persist = _persist_tag_sub
+        title = str(updated.get("tag") or "")
+        items = [str(item.get("title") or "") for item in changes]
+    try:
+        delivered = await send(session, updated, changes)
+    except Exception as exc:
+        logger.warning("Suwayomi %s subscription delivery failed: %s", kind, exc)
+        return False
+    if not delivered:
+        logger.warning("Suwayomi %s subscription delivery failed", kind)
+        return False
+
+    def checkpoint() -> None:
+        try:
+            persist(session, updated, previous=current)
+            _record_subscription_push(session, kind, title, items)
+        except Exception:
+            logger.exception("Could not save Suwayomi %s subscription delivery", kind)
+
+    # Keep the subscription lock until a completed delivery has been saved.
+    worker = asyncio.create_task(asyncio.to_thread(checkpoint))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await worker
+        raise
+    if kind == "work":
+        await _remember_subscription_push(session, updated, changes)
+    return True
 
 
 async def _remember_subscription_push(
@@ -3379,12 +3579,9 @@ async def _remember_subscription_push(
         logger.warning("suwayomi: failed to remember subscription push: %s", exc)
 
 
-async def _subscription_loop() -> None:
-    logger.info(
-        "suwayomi: 订阅检查循环已启动（默认每 %d 分钟检查一次，启动后立即检查）",
-        max(1, int(_cfg("subscription_check_interval", 30) or 30)),
-    )
-    while True:
+async def _subscription_round() -> None:
+    _subscription_status.update(running=True, queued=False, last_started=time.time())
+    try:
         try:
             push = _cfg_bool("subscription_push_enabled", True)
             data = await asyncio.to_thread(_load_subscriptions)
@@ -3403,43 +3600,29 @@ async def _subscription_loop() -> None:
                         if not isinstance(sub, dict):
                             continue
                         checked += 1
-                        new_chapters = await _check_subscription(
-                            session, sub, round_payloads=round_payloads
+                        _, delivered = await _check_subscription(
+                            session, sub, round_payloads=round_payloads, push=push
                         )
-                        if new_chapters and push:
-                            try:
-                                await _send_subscription_update(
-                                    session, sub, new_chapters
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    "Suwayomi subscription push failed: %s", exc
-                                )
-                            else:
-                                pushed += 1
-                                await _remember_subscription_push(
-                                    session, sub, new_chapters
-                                )
+                        pushed += int(delivered)
                 tags_data = data.get("tag_subs")
                 if isinstance(tags_data, dict) and push:
                     for session, subs in list(tags_data.items()):
                         if not session or not isinstance(subs, list):
                             continue
                         for sub in list(subs):
+                            if not isinstance(sub, dict):
+                                continue
                             checked += 1
                             try:
-                                new_results = await asyncio.to_thread(
-                                    _check_tag_subscription, session, sub
+                                _, delivered = await _check_tag_subscription(
+                                    session, sub
                                 )
-                                if new_results:
-                                    pushed += 1
-                                    await _send_tag_subscription_update(
-                                        session, sub, new_results
-                                    )
+                                pushed += int(delivered)
                             except Exception as exc:
                                 logger.warning(
                                     "suwayomi: tag subscription check error: %s", exc
                                 )
+            _subscription_status.update(checked=checked, pushed=pushed, error="")
             logger.info(
                 "suwayomi: 订阅检查完成（检查 %d 项，推送 %d 项）",
                 checked,
@@ -3448,9 +3631,378 @@ async def _subscription_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            _subscription_status["error"] = str(exc)[:200]
             logger.warning("suwayomi: subscription loop error: %s", exc)
-        interval_min = max(1, int(_cfg("subscription_check_interval", 30) or 30))
-        await asyncio.sleep(interval_min * 60)
+    finally:
+        _subscription_status.update(running=False, last_finished=time.time())
+
+
+async def _subscription_loop() -> None:
+    global _subscription_wakeup, _subscription_loop_ref
+    wakeup = _subscription_wakeup = asyncio.Event()
+    _subscription_loop_ref = asyncio.get_running_loop()
+    try:
+        logger.info(
+            "suwayomi: 订阅检查循环已启动（默认每 %d 分钟检查一次，启动后立即检查）",
+            max(1, int(_cfg("subscription_check_interval", 30) or 30)),
+        )
+        while True:
+            await _subscription_round()
+            interval_min = max(1, int(_cfg("subscription_check_interval", 30) or 30))
+            _subscription_status["next_at"] = time.time() + interval_min * 60
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=interval_min * 60)
+            except asyncio.TimeoutError:
+                pass
+            wakeup.clear()
+    finally:
+        if _subscription_wakeup is wakeup:
+            _subscription_wakeup = _subscription_loop_ref = None
+            _subscription_status.update(running=False, queued=False, next_at=None)
+
+
+def _request_subscription_check() -> tuple[bool, str]:
+    task = _subscription_task
+    loop, wakeup = _subscription_loop_ref, _subscription_wakeup
+    if (
+        task is None
+        or task.done()
+        or loop is None
+        or wakeup is None
+        or loop.is_closed()
+    ):
+        return False, "订阅检查循环尚未运行。"
+    if _subscription_status["running"] or _subscription_status["queued"]:
+        return False, "订阅检查正在进行中。"
+    _subscription_status["queued"] = True
+    loop.call_soon_threadsafe(wakeup.set)
+    return True, "已开始检查订阅，结果稍后显示在这里。"
+
+
+def _record_subscription_push(
+    session: str, kind: str, title: str, items: list[str]
+) -> None:
+    entry = {
+        "at": time.time(),
+        "session": session,
+        "kind": kind,
+        "title": title,
+        "count": len(items),
+        "items": [str(item)[:60] for item in items[:5]],
+    }
+    with _state_lock:
+        log = _read_state().get("push_log")
+        log = log if isinstance(log, list) else []
+        _write_state({"push_log": [entry, *log][:_PUSH_LOG_MAX]})
+
+
+def _dashboard_push_log() -> list[dict]:
+    log = _read_state().get("push_log")
+    if not isinstance(log, list):
+        return []
+    return [entry for entry in log if isinstance(entry, dict)]
+
+
+def _dashboard_runtime_snapshot() -> dict[str, Any]:
+    """在事件循环线程里调用：阅读会话与待选格式任务只在事件循环里读写。"""
+    reading = []
+    for session, state in list(_reading_sessions.items()):
+        manga = state.get("manga") or {}
+        chapter = state.get("chapter") or {}
+        total = len(state.get("page_urls") or [])
+        start = int(state.get("page_cursor") or 0)
+        batch = max(1, int(state.get("batch_size") or 1))
+        end = int(state.get("page_end") or min(total, start + batch))
+        label = _chapter_label(chapter, 0)
+        name = str(chapter.get("name") or "").strip()
+        reading.append(
+            {
+                "session": session,
+                "title": str(manga.get("title") or "未命名漫画"),
+                "chapter": name if label in name else f"{label} {name}".strip(),
+                "page_start": min(total, start + 1),
+                "page_end": min(total, end),
+                "total": total,
+                "updated_at": state.get("updated_at"),
+            }
+        )
+    reading.sort(key=lambda row: row.get("updated_at") or 0, reverse=True)
+    pending = []
+    for session, job in list(_pending_jobs.items()):
+        manga = job.get("manga") or {}
+        pending.append(
+            {
+                "session": session,
+                "title": str(manga.get("title") or "未命名漫画"),
+                "chapter": _chapter_label(job.get("chapter") or {}, 0),
+            }
+        )
+    status = dict(_subscription_status)
+    status["interval_min"] = max(
+        1, int(_cfg("subscription_check_interval", 30) or 30)
+    )
+    status["push_enabled"] = _cfg_bool("subscription_push_enabled", True)
+    status["loop_alive"] = (
+        _subscription_task is not None and not _subscription_task.done()
+    )
+    return {
+        "reading_list": reading,
+        "pending_list": pending,
+        "subscription_check": status,
+    }
+
+
+def _dashboard_end_reading(payload: Any) -> tuple[bool, str]:
+    if not isinstance(payload, dict):
+        return False, "请求格式不正确。"
+    session = str(payload.get("session") or "")
+    kind = payload.get("kind", "reading")
+    if kind not in ("reading", "pending"):
+        return False, "无法识别要处理的会话类型。"
+    pending = kind == "pending"
+    table = _pending_jobs if pending else _reading_sessions
+    if not session or table.pop(session, None) is None:
+        return False, "这条记录已经不存在了。"
+    return True, "已撤下等待选择格式的下载。" if pending else "已结束这个阅读会话。"
+
+
+_preview_cover_misses: dict[tuple[str, str], float] = {}
+_STATUS_NAMES = {"ONGOING": "连载中", "COMPLETED": "已完结", "LICENSED": "已授权", "ON_HIATUS": "休刊中", "CANCELLED": "已腰斩"}
+
+
+def _cached_cover(manga_id: str) -> bytes | None:
+    """样张用封面：先读插件数据目录 covers/ 里的缓存，没有再向 Suwayomi 取并存下。"""
+    if not re.fullmatch(r"\d+", manga_id or ""):
+        return None
+    base_url = _suwayomi_url()
+    cache_key = (base_url, manga_id)
+    folder = _data_dir() / "covers"
+    if base_url != _CONF_DEFAULTS["suwayomi_url"]:
+        folder /= hashlib.sha256(base_url.encode()).hexdigest()
+    for path in sorted(folder.glob(f"{manga_id}.*")):
+        if path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+            try:
+                data = path.read_bytes()
+                with PILImage.open(io.BytesIO(data)) as probe:
+                    probe.verify()
+                return data
+            except (OSError, ValueError, SyntaxError, PILImage.DecompressionBombError):
+                continue
+    if time.monotonic() - _preview_cover_misses.get(cache_key, -600) < 600:
+        return None
+    try:
+        data = _http_bytes(f"{base_url}/api/v1/manga/{manga_id}/thumbnail", timeout=8)
+        with PILImage.open(io.BytesIO(data)) as probe:
+            suffix = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}.get(probe.format)
+            probe.verify()
+    except Exception:
+        _preview_cover_misses[cache_key] = time.monotonic()
+        return None
+    _preview_cover_misses.pop(cache_key, None)
+    if suffix:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=folder, delete=False) as temp:
+                temp_path = Path(temp.name)
+                try:
+                    temp.write(data)
+                    temp.close()
+                    temp_path.replace(folder / f"{manga_id}.{suffix}")
+                finally:
+                    temp.close()
+                    temp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Could not cache Suwayomi preview cover: %s", exc)
+    return data
+
+
+def _preview_works(kind: str) -> list[dict]:
+    subscriptions: dict[str, dict] = {}
+    for session, subs in _load_subscriptions().items():
+        if session == "tag_subs" or not isinstance(subs, list):
+            continue
+        for sub in subs:
+            if not isinstance(sub, dict):
+                continue
+            manga_id = str(sub.get("manga_id"))
+            if re.fullmatch(r"[0-9]+", manga_id):
+                subscriptions.setdefault(str(int(manga_id)), sub)
+            if len(subscriptions) == 3:
+                break
+        if len(subscriptions) == 3:
+            break
+
+    ids = list(subscriptions)
+    variables = {f"id{i}": int(mid) for i, mid in enumerate(ids)}
+    selections = [
+        f"m{i}: manga(id: $id{i}) {{ ...PreviewManga }}" for i in range(len(ids))
+    ]
+    if kind != "notice" and len(ids) < 3:
+        selections.append(
+            "library: mangas(condition: { inLibrary: true }, first: 3) "
+            "{ nodes { ...PreviewManga } }"
+        )
+    if not selections:
+        return []
+
+    declaration = ", ".join("$" + key + ": Int!" for key in variables)
+    operation = f"query CardPreview({declaration})" if declaration else "query CardPreview"
+    chapter_nodes = (
+        "nodes { id name chapterNumber scanlator sourceOrder uploadDate }"
+        if kind != "search"
+        else "nodes { chapterNumber }"
+    )
+    try:
+        response = _gql(
+            f"""{operation} {{ {" ".join(selections)} }}
+fragment PreviewManga on MangaType {{
+  id title author artist genre status description source {{ id displayName }}
+  chapters {{ totalCount {chapter_nodes} }}
+}}""",
+            variables,
+            timeout=8,
+        )
+        data = response.get("data") or {}
+    except Exception as exc:
+        logger.warning("Could not load Suwayomi preview metadata: %s", exc)
+        data = {}
+
+    records = {mid: data.get(f"m{i}") or {} for i, mid in enumerate(ids)}
+    for manga in (data.get("library") or {}).get("nodes") or []:
+        records.setdefault(str(manga["id"]), manga)
+    works = []
+    for mid, live in records.items():
+        sub = subscriptions.get(mid) or {}
+        cached = sub.get("manga") if isinstance(sub.get("manga"), dict) else {}
+        manga = {**cached, **live}
+        title = str(manga.get("title") or sub.get("title") or "").strip()
+        if not title:
+            continue
+        chapters = live.get("chapters") or {}
+        count = chapters.get("totalCount")
+        nodes = chapters.get("nodes") or []
+        count_label = _chapter_count_label(nodes, count) if count is not None else ""
+        if count is None and (recorded := len(_subscription_chapter_ids(sub))):
+            count_label = f"已记录 {recorded} 条章节"
+        author = str(manga.get("author") or manga.get("artist") or "").strip()
+        source = live.get("source")
+        source_label = (
+            _source_label(source)
+            if source
+            else str(sub.get("source_label") or cached.get("source_label") or "")
+        )
+        works.append(
+            {
+                "id": mid,
+                "title": title,
+                "source_label": source_label,
+                "author": author,
+                "count_label": count_label,
+                "tags": _normalize_genre(manga.get("genre"))[:4],
+                "status": _STATUS_NAMES.get(str(manga.get("status") or "").upper(), ""),
+                "synopsis": _clean_description_multiline(manga.get("description"), 60),
+                "chapters": nodes,
+            }
+        )
+        if len(works) == 3:
+            break
+    return works
+
+
+def _preview_upload_time(chapter: dict) -> float:
+    try:
+        timestamp = int(chapter.get("uploadDate") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, timestamp / 1000 if timestamp > 100_000_000_000 else timestamp)
+
+
+def _render_card_preview(payload: Any) -> dict[str, Any]:
+    """Render a dashboard preview from real subscriptions and Suwayomi records."""
+    payload = payload if isinstance(payload, dict) else {}
+    colors = {
+        "background": _card_color(payload.get("background"), _badge_color()),
+        "number_color": _card_color(payload.get("number_color"), _badge_text_color()),
+        **_card_options(None, payload.get("style"), payload.get("cover_mode")),
+    }
+    kind = str(payload.get("kind") or "search")
+    if kind not in ("search", "chapter", "notice"):
+        kind = "search"
+    works = _preview_works(kind)
+    images = []
+    show_cover = colors["cover_mode"] != "hidden"
+    if kind == "chapter":
+        caption = "暂无可用于预览的章节目录。"
+        if work := next((work for work in works if work["chapters"]), None):
+            chapters = work["chapters"]
+            if not _is_eh_label(work["source_label"]):
+                chapters = [
+                    chapter
+                    for _, chapter in sorted(enumerate(chapters), key=_directory_chapter_key)
+                ]
+            rows = _chapter_card_rows(chapters[:CHAPTER_FIRST_PAGE_SIZE])
+            rest = max(0, len(chapters) - CHAPTER_FIRST_PAGE_SIZE)
+            page_count = 1 + math.ceil(rest / CHAPTER_CONTINUATION_PAGE_SIZE)
+            if show_cover:
+                work["cover"] = _cached_cover(work["id"])
+            images = render_chapter_cards(work, [(1, rows)], page_count, **colors)
+            caption = "显示真实章节目录的第一页。"
+    elif kind == "notice":
+        caption = "暂无可用于预览的订阅章节。"
+        work = max(
+            (work for work in works if work["chapters"]),
+            key=lambda work: max(_preview_upload_time(ch) for ch in work["chapters"]),
+            default=None,
+        )
+        if work is not None:
+            recent = sorted(
+                work["chapters"],
+                key=lambda chapter: (
+                    _preview_upload_time(chapter), _chapter_sort_key(chapter, 0)
+                ),
+                reverse=True,
+            )[:5]
+            rows = _chapter_card_rows(recent)
+            labels = tuple(row["label"] for row in rows)
+            if show_cover:
+                work["cover"] = _cached_cover(work["id"])
+            summary = f"最近 {len(labels)} 条"
+            if timestamp := _preview_upload_time(recent[0]):
+                try:
+                    summary += f" · 最近发布 {time.strftime('%Y-%m-%d', time.localtime(timestamp))}"
+                except (ValueError, OverflowError, OSError):
+                    pass
+            images = render_subscription_notice(
+                "最新收录章节", summary, work, labels, **colors
+            )
+            caption = "显示已订阅作品的真实章节。"
+    else:
+        caption = "订阅和书架暂无可用于预览的作品。"
+        if works:
+            if show_cover:
+                for work in works:
+                    work["cover"] = _cached_cover(work["id"])
+            images = render_search_cards("馆藏选录", works, **colors)
+            caption = "作品取自订阅和书架。"
+    if not images:
+        return {"image": "", "caption": caption, "kind": kind}
+    with PILImage.open(io.BytesIO(images[0])) as card:
+        width = 720
+        height = round(card.height * width / card.width)
+        small = card.convert("RGB").resize(
+            (width, height), PILImage.Resampling.LANCZOS
+        )
+    buffer = io.BytesIO()
+    small.save(buffer, "JPEG", quality=85, optimize=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return {
+        "image": "data:image/jpeg;base64," + encoded,
+        "width": width,
+        "height": height,
+        "kind": kind,
+        "caption": caption,
+        **colors,
+    }
 
 
 async def _send_file_message(session: str, file_path: Path, display_name: str) -> None:
@@ -3640,6 +4192,8 @@ def _reading_chapter_order(chapters: list[dict]) -> list[dict]:
 
 
 def _save_reading_session(session: str, state: dict) -> None:
+    state["updated_at"] = time.time()
+    _reading_sessions.pop(session, None)
     _reading_sessions[session] = state
     while len(_reading_sessions) > 8:
         _reading_sessions.pop(next(iter(_reading_sessions)))
@@ -3650,8 +4204,12 @@ async def _send_reading_batch(
     state: dict,
     forward_event: AstrMessageEvent | None,
     *,
+    previous_state: dict | None,
     end_before: int | None = None,
 ) -> str:
+    stale_session = "这批阅读请求已失效，请重新打开漫画。"
+    if _reading_sessions.get(session) is not previous_state:
+        return stale_session
     page_urls = state.get("page_urls") or []
     total = len(page_urls)
     if not total:
@@ -3679,6 +4237,8 @@ async def _send_reading_batch(
             return "当前批次的页面下载失败，请稍后重试。"
         if not local_pages:
             return "当前批次的页面下载失败，请稍后重试。"
+        if _reading_sessions.get(session) is not previous_state:
+            return stale_session
         title = f"《{manga.get('title') or '未命名漫画'}》{_chapter_label(chapter, 0)}"
         shown_end = start + len(local_pages)
         position = f"第 {start + 1}–{shown_end} 页 / 共 {total} 页"
@@ -3709,6 +4269,8 @@ async def _send_reading_batch(
             logger.warning("Suwayomi reading batch delivery failed: %s", exc)
             mode = "合并转发" if forward_event is not None else "图片"
             return f"当前批次{mode}发送失败，阅读进度已保留，请稍后重试。"
+        if _reading_sessions.get(session) is not previous_state:
+            return stale_session
         state["page_end"] = shown_end
         _save_reading_session(session, state)
         if forward_event is not None:
@@ -3720,7 +4282,10 @@ async def _send_reading_batch(
 
 
 async def _switch_reading_chapter(
-    session: str, state: dict, forward_event: AstrMessageEvent | None
+    session: str,
+    state: dict,
+    forward_event: AstrMessageEvent | None,
+    previous_state: dict,
 ) -> str:
     chapter = state.get("chapter") or {}
     try:
@@ -3736,7 +4301,9 @@ async def _switch_reading_chapter(
         )
     state["page_urls"] = page_urls
     state["page_cursor"] = 0
-    return await _send_reading_batch(session, state, forward_event)
+    return await _send_reading_batch(
+        session, state, forward_event, previous_state=previous_state
+    )
 
 
 @pydantic_dataclass
@@ -3804,6 +4371,12 @@ class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
             "yesterday": "昨日",
         }
         try:
+            eh_source = await asyncio.to_thread(_find_source, "ExHentai")
+        except Exception as exc:
+            return f"读取漫画源失败：{exc}"
+        if not eh_source:
+            return "Suwayomi 当前没有可用于读取 E 站榜单的漫画源。"
+        try:
             raw = await asyncio.to_thread(
                 _http_bytes, f"https://e-hentai.org/toplist.php?tl={tl}"
             )
@@ -3823,11 +4396,6 @@ class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
             items.append((rank, gid, title))
         if not items:
             return "表站该榜单当前为空（可能今天还没生成）。"
-        eh_source = {
-            "id": _KNOWN_SOURCE_IDS.get("ExHentai", "6024400692103629868"),
-            "displayName": "ExHentai",
-            "lang": "en",
-        }
         rows = []
         for _rank, gid, title in items:
             try:
@@ -3849,7 +4417,7 @@ class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
                 row = dict(one)
                 row["title"] = row.get("title") or title
                 row["source_id"] = str(eh_source["id"])
-                row["source_label"] = "ExHentai"
+                row["source_label"] = _source_label(eh_source)
                 rows.append(row)
             except Exception as exc:
                 logger.warning(
@@ -3896,9 +4464,9 @@ class SuwayomiSearchTool(FunctionTool[AstrAgentContext]):
         "search_type（tag 或 artist），不要换关键词，插件会返回该标签/画师下一批不重复的候选；"
         "画师搜索只返回汉化作品，换一批会按原顺序继续抽取后面的汉化作品；"
         "用户说“换个标签/换个画师/搜新词”才换 keyword。"
-        "也支持热榜查询：mode=trending，range=日榜/周榜/月榜"
-        "（日榜即过去24小时/今天）。source 不填时使用插件默认源"
-        "（默认禁漫天堂）；只有用户明确说“全部/全局/所有源”时才把"
+        "也支持热榜查询：mode=trending。专门适配的源支持日榜/周榜/月榜，"
+        "其他源返回 Suwayomi 的热门列表。source 不填时使用插件默认源"
+        "（优先禁漫天堂，未安装时用可用源）；只有用户明确说“全部/全局/所有源”时才把"
         "search_all_sources=true，按漫画源分组搜索，每个漫画源默认各抽取 3 本"
         "（可在插件设置 global_search_per_source 修改），各源合计仍受 limit 限制；"
         "用户说第几条后，默认用 suwayomi_download 下载；"
@@ -3920,7 +4488,7 @@ class SuwayomiSearchTool(FunctionTool[AstrAgentContext]):
                 },
                 "source": {
                     "type": "string",
-                    "description": "具体漫画源名，如禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站在源设置切换)。不填用插件默认源；不要在这一项填全局/全部。",
+                    "description": "Suwayomi 中已安装的具体漫画源名或源 ID，可用 suwayomi_sources 查看。不填用插件默认源；不要在这一项填全局/全部。",
                 },
                 "search_all_sources": {
                     "type": "boolean",
@@ -3962,7 +4530,7 @@ class SuwayomiSearchTool(FunctionTool[AstrAgentContext]):
         if search_all:
             source_name = "全局"
         elif not source_name:
-            source_name = _default_source_name()
+            source_name = await asyncio.to_thread(_default_source_name)
         range_key = _normalize_range(kwargs.get("range") or "日榜")
         range_label = {"day": "日榜", "week": "周榜", "month": "月榜"}[range_key]
         limit = int(kwargs.get("limit") or _cfg("search_limit", 6) or 6)
@@ -3986,6 +4554,11 @@ class SuwayomiSearchTool(FunctionTool[AstrAgentContext]):
             logger.exception("suwayomi: search failed")
             return f"搜索失败：{exc}"
         if mode == "trending":
+            optimized_ids = set(_KNOWN_SOURCE_IDS.values())
+            supported = {row["source_id"] in optimized_ids for row in flat}
+            if False in supported:
+                range_label = f"热门（专用源按{range_label}）" if True in supported else "热门"
+            source_name = "全局" if search_all else flat[0]["source_label"]
             subtitle = f"{source_name}·{range_label}"
         else:
             subtitle = query
@@ -4407,7 +4980,7 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "查看本机 Suwayomi 已安装的漫画源，或切换默认搜索源。"
         "用户问“有哪些漫画源/默认源是什么”时用 action=list；"
-        "用户说“默认源改成哔咔/拷贝”时用 action=set 并填 source。"
+        "用户说“默认源改成某个源”时用 action=set 并填 source。"
         "设置会持久保存，重启插件后仍然生效。"
     )
     parameters: dict = Field(
@@ -4421,7 +4994,7 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
                 },
                 "source": {
                     "type": "string",
-                    "description": "set 时填源名或源 ID，例如 禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站在源设置切换)。",
+                    "description": "set 时填写 Suwayomi 中已安装的源名或源 ID。",
                 },
             },
             "required": ["action"],
@@ -4432,46 +5005,36 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
         self, context: ContextWrapper[AstrAgentContext], **kwargs
     ) -> ToolExecResult:
         action = (kwargs.get("action") or "list").strip().lower()
-        if action == "list":
-            try:
-                sources = await asyncio.to_thread(_fetch_sources, True)
-            except Exception as exc:
-                logger.exception("suwayomi: list sources failed")
-                return f"读取漫画源失败：{exc}"
-            current = _default_source_name()
-            lines = [f"当前默认源：{current}"]
-            for src in sources:
-                sid = str(src.get("id") or "")
-                if sid == "0":
-                    continue
-                label = _source_label(src)
-                lang = str(src.get("lang") or "")
-                lines.append(f"{label}（id={sid}，lang={lang}）")
-            return "\n".join(lines)
+        if action not in ("list", "set"):
+            return "suwayomi_sources 的 action 只支持 list 或 set。"
+        name = (kwargs.get("source") or "").strip()
         if action == "set":
-            name = (kwargs.get("source") or "").strip()
             if not name:
                 return "请提供要切换的源名或源 ID。"
-            if name in ("全局", "全部", "所有"):
+            if name.casefold() in ("全局", "全部", "所有", "all", "global"):
                 return "默认源必须是具体漫画源，不能设为全局。"
-            source = await asyncio.to_thread(_find_source, name)
-            if not source:
-                try:
-                    available = await asyncio.to_thread(_fetch_sources, True)
-                    labels = "、".join(
-                        _source_label(s)
-                        for s in available
-                        if str(s.get("id") or "") != "0"
-                    )
-                except Exception:
-                    labels = (
-                        "禁漫天堂、哔咔漫画、拷贝漫画、E站(ExHentai，表/里站源设置切换)"
-                    )
-                return f"找不到漫画源“{name}”。可用源：{labels}"
-            label = _source_label(source)
-            _write_state({"default_source": label})
-            return f"已把默认漫画源切换为：{label}。"
-        return "suwayomi_sources 的 action 只支持 list 或 set。"
+        try:
+            sources = await asyncio.to_thread(_source_order, True)
+        except Exception as exc:
+            logger.exception("Could not list Suwayomi sources")
+            return f"读取漫画源失败：{exc}"
+        if not sources:
+            return "Suwayomi 当前没有可用的漫画源。"
+        if action == "list":
+            current = _find_source(_configured_source(), sources) or sources[0]
+            lines = [f"当前默认源：{_source_label(current)}"]
+            lines.extend(
+                f"{_source_label(source)}（id={source['id']}，lang={source.get('lang') or '—'}）"
+                for source in sources
+            )
+            return "\n".join(lines)
+        source = _find_source(name, sources)
+        if not source:
+            return f"无法确定漫画源“{name}”。请用 suwayomi_sources 查看源列表并指定源 ID。"
+        ok, message = await asyncio.to_thread(
+            _dashboard_save_settings, {"default_source": str(source["id"])}
+        )
+        return f"已把默认漫画源切换为：{_source_label(source)}。" if ok else message
 
 
 @pydantic_dataclass
@@ -4546,6 +5109,7 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
             batch_size = default_batch_size
         batch_size = max(1, min(20, batch_size))
         forward_event = event if event.get_platform_name() == "aiocqhttp" else None
+        previous_state = _reading_sessions.get(session)
 
         if action == "open":
             search_index = kwargs.get("search_index")
@@ -4603,9 +5167,11 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
                 "page_cursor": 0,
                 "batch_size": batch_size,
             }
-            return await _send_reading_batch(session, state, forward_event)
+            return await _send_reading_batch(
+                session, state, forward_event, previous_state=previous_state
+            )
 
-        state = _reading_sessions.get(session)
+        state = previous_state
         if not state:
             return "当前没有正在阅读的漫画，请先用 suwayomi_read 的 action=open 打开。"
         current = state["page_cursor"]
@@ -4618,7 +5184,9 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
             if previous_end >= total:
                 return "已经是最后一页了。"
             state["page_cursor"] = previous_end
-            return await _send_reading_batch(session, state, forward_event)
+            return await _send_reading_batch(
+                session, state, forward_event, previous_state=previous_state
+            )
 
         if action == "prev_page":
             prev_start = max(0, current - batch_size)
@@ -4626,7 +5194,11 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
                 return "已经是第一页了。"
             state["page_cursor"] = prev_start
             return await _send_reading_batch(
-                session, state, forward_event, end_before=current
+                session,
+                state,
+                forward_event,
+                previous_state=previous_state,
+                end_before=current,
             )
 
         order = state.get("order") or _reading_chapter_order(
@@ -4670,7 +5242,9 @@ class SuwayomiReadTool(FunctionTool[AstrAgentContext]):
             if current_pos <= 0:
                 return "已经是第一话。"
             state["chapter"] = order[current_pos - 1]
-        return await _switch_reading_chapter(session, state, forward_event)
+        return await _switch_reading_chapter(
+            session, state, forward_event, previous_state
+        )
 
 
 @pydantic_dataclass
@@ -4787,7 +5361,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
             if action in ("subscribe_tag", "subscribe_artist"):
                 source_name = (
                     kwargs.get("source") or ""
-                ).strip() or _default_source_name()
+                ).strip() or await asyncio.to_thread(_default_source_name)
                 ok_count = 0
                 exists_count = 0
                 details = []
@@ -4849,7 +5423,9 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                 return "批量订阅需要提供 names，多个名称用逗号或中文逗号分隔。"
             if len(names) > 20:
                 return "一次最多批量订阅 20 部漫画，请拆分后再试。"
-            source_name = (kwargs.get("source") or "").strip() or _default_source_name()
+            source_name = (kwargs.get("source") or "").strip() or await asyncio.to_thread(
+                _default_source_name
+            )
 
             rows = []
             cards_enabled = _result_cards_enabled()
@@ -4898,6 +5474,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                     "title": title,
                     "source_label": source_label,
                     "chapter_ids": [],
+                    "created_at": time.time(),
                 }
                 try:
                     payload = await asyncio.to_thread(
@@ -4983,15 +5560,15 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                     "title": title,
                     "source_label": source_label,
                     "chapter_ids": [],
+                    "created_at": time.time(),
                 }
-            else:
-                sub["title"] = title or sub.get("title")
-                sub["source_label"] = source_label or sub.get("source_label")
-            if chapters:
                 _set_subscription_chapter_ids(
                     sub,
                     {str(c["id"]) for c in chapters if c.get("id") is not None},
                 )
+            else:
+                sub["title"] = title or sub.get("title")
+                sub["source_label"] = source_label or sub.get("source_label")
             _persist_subscription(session, sub)
             count = len(_subscription_chapter_ids(sub))
             if _result_cards_enabled():
@@ -5123,7 +5700,7 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                             continue
                         source = (
                             str(sub.get("source") or "").strip()
-                            or _default_source_name()
+                            or await asyncio.to_thread(_default_source_name)
                         )
                         count = len(sub.get("seen_ids") or [])
                         first = {}
@@ -5202,22 +5779,25 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
         reports = []
         for sub in targets:
             title = sub.get("title") or f"漫画 {sub.get('manga_id')}"
-            new_chapters = await _check_subscription(session, sub, allow_full=True)
+            new_chapters, delivered = await _check_subscription(session, sub)
             if new_chapters:
-                await _send_subscription_update(session, sub, new_chapters)
-                reports.append(f"《{title}》新增 {len(new_chapters)} 个章节，已推送。")
+                delivery = "已推送" if delivered else "本次推送失败，下次检查会重试"
+                reports.append(
+                    f"《{title}》新增 {len(new_chapters)} 个章节，{delivery}。"
+                )
             else:
                 reports.append(f"《{title}》没有新章节。")
         for ts in tag_subs:
             tag = ts.get("tag") or ""
-            new_results = await asyncio.to_thread(_check_tag_subscription, session, ts)
+            label = "画师" if ts.get("kind") == "artist" else "标签"
+            new_results, delivered = await _check_tag_subscription(session, ts)
             if new_results:
-                await _send_tag_subscription_update(session, ts, new_results)
+                delivery = "已推送" if delivered else "本次推送失败，下次检查会重试"
                 reports.append(
-                    f"标签「{tag}」发现 {len(new_results)} 部新作品，已推送。"
+                    f"{label}「{tag}」发现 {len(new_results)} 部新作品，{delivery}。"
                 )
             else:
-                reports.append(f"标签「{tag}」没有新作品。")
+                reports.append(f"{label}「{tag}」没有新作品。")
         return "\n".join(reports)
 
 
@@ -5377,6 +5957,11 @@ class SuwayomiPlugin(Star):
     async def terminate(self) -> None:
         global _client, _subscription_task
         task, _subscription_task = _subscription_task, None
+        routes = getattr(self.context, "registered_web_apis", None)
+        if isinstance(routes, list):
+            routes[:] = [
+                route for route in routes if getattr(route[1], "__self__", None) is not self
+            ]
         if task is not None and not task.done():
             task.cancel()
             try:
@@ -5411,6 +5996,46 @@ class SuwayomiPlugin(Star):
             ["POST"],
             "Remove a Suwayomi subscription",
         )
+        register_api(
+            f"{PAGE_API_PREFIX}/subscriptions/check",
+            self._page_check_subscriptions,
+            ["POST"],
+            "Check Suwayomi subscriptions now",
+        )
+        register_api(
+            f"{PAGE_API_PREFIX}/reading/end",
+            self._page_end_reading,
+            ["POST"],
+            "End a Suwayomi reading session",
+        )
+        register_api(
+            f"{PAGE_API_PREFIX}/cards/preview",
+            self._page_card_preview,
+            ["POST"],
+            "Preview Suwayomi chat cards",
+        )
+
+    async def _page_check_subscriptions(self) -> dict:
+        ok, message = _request_subscription_check()
+        return {"ok": ok, "message": message, "data": _dashboard_runtime_snapshot()}
+
+    async def _page_end_reading(self) -> dict:
+        if request is None:
+            return {"ok": False, "message": "页面请求上下文不可用。"}
+        payload = await request.get_json(silent=True)
+        ok, message = _dashboard_end_reading(payload)
+        return {"ok": ok, "message": message, "data": _dashboard_runtime_snapshot()}
+
+    async def _page_card_preview(self) -> dict:
+        if request is None:
+            return {"ok": False, "message": "页面请求上下文不可用。"}
+        try:
+            payload = await request.get_json(silent=True)
+            data = await asyncio.to_thread(_render_card_preview, payload)
+            return {"ok": True, "data": data}
+        except Exception:
+            logger.exception("Could not render a Suwayomi card preview")
+            return {"ok": False, "message": "卡片预览生成失败。"}
 
     async def _page_remove_subscription(self) -> dict:
         if request is None:
@@ -5427,6 +6052,8 @@ class SuwayomiPlugin(Star):
     async def _page_status(self) -> dict:
         try:
             data = await asyncio.to_thread(_dashboard_status_snapshot)
+            data.update(_dashboard_runtime_snapshot())
+            data["push_log"] = await asyncio.to_thread(_dashboard_push_log)
             return {"ok": True, "data": data}
         except Exception as exc:
             return {

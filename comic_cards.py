@@ -1,3 +1,4 @@
+import contextvars
 import io
 import os
 import unicodedata
@@ -6,7 +7,15 @@ from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 
-from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+from PIL import (
+    Image,
+    ImageColor,
+    ImageDraw,
+    ImageEnhance,
+    ImageFilter,
+    ImageFont,
+    ImageOps,
+)
 
 WIDTH = 1080
 LEFT = 60
@@ -189,33 +198,11 @@ def _canvas(height, colors: _Palette):
 def _cover(image, xy, size, payload: bytes | None, title: str, outline: str):
     x, y = xy
     width, height = size
-    block = None
-    if payload:
-        try:
-            with Image.open(io.BytesIO(payload)) as original:
-                art = ImageOps.exif_transpose(original).convert("RGB")
-                block = ImageOps.fit(art, size, method=Image.Resampling.LANCZOS)
-        except (OSError, ValueError, Image.DecompressionBombError):
-            pass
+    block = _load_cover(payload, size, _COVER_MODE.get(), _COVER_TONES.get())
     if block is None:
         colors = ("#2f4a5a", "#6e3b3b", "#3e5641", "#755a38")
-        block = Image.new("RGB", size, colors[sum(map(ord, title)) % len(colors)])
-        draw = ImageDraw.Draw(block)
-        inset = max(6, width // 10)
-        draw.rectangle(
-            (inset, inset, width - inset - 1, height - inset - 1),
-            outline="#c8bca8",
-            width=2,
-        )
-        _label(
-            draw,
-            (width // 2, height // 2),
-            (title.strip() or "·")[0],
-            round(width * 0.43),
-            PAPER,
-            "book",
-            "mm",
-        )
+        fill = colors[sum(map(ord, title or "·")) % len(colors)]
+        block = _bookplate(size, title, fill, "#c8bca8", PAPER)
     mask = Image.new("L", (width * 3, height * 3))
     ImageDraw.Draw(mask).rounded_rectangle(
         (0, 0, mask.width - 1, mask.height - 1), radius=30, fill=255
@@ -256,7 +243,14 @@ def _meta(draw, x, y, item, color, size=37):
     ]
     values = [str(value).strip() for value in values if value and str(value).strip()]
     if values:
-        text = _wrap(" · ".join(values), RIGHT - x, size, "regular", 1)[0]
+        width = RIGHT - x
+        line = " · ".join(values)
+        if item.get("count_label") and len(values) > 1:
+            while size > 30 and _width(line, _font(size, "regular")) > width:
+                size -= 1
+            if _width(line, _font(size, "regular")) > width:
+                line = " · ".join([values[-1], *values[:-1]])
+        text = _wrap(line, width, size, "regular", 1)[0]
         _label(draw, (x, y), text, size, color)
 
 
@@ -266,7 +260,7 @@ def _encode(image: Image.Image) -> bytes:
         return buffer.getvalue()
 
 
-def render_search_cards(
+def _classic_search_cards(
     subtitle: str,
     entries: list[dict],
     *,
@@ -338,7 +332,7 @@ def render_search_cards(
     return images
 
 
-def render_chapter_cards(
+def _classic_chapter_cards(
     work: dict,
     pages: list[tuple[int, list[dict]]],
     page_count: int,
@@ -418,7 +412,7 @@ def render_chapter_cards(
                 draw.rounded_rectangle(
                     (version_x, y + 27, version_x + chip_width, y + 76),
                     radius=8,
-                    fill=CHIP,
+                    fill=colors.chip,
                 )
                 _label(
                     draw,
@@ -477,7 +471,7 @@ def _collection_header(draw, section, heading, summary, page, page_count, colors
     return bottom + 18
 
 
-def render_collection_cards(
+def _classic_collection_cards(
     section: str,
     heading: str,
     summary: str,
@@ -586,7 +580,7 @@ def render_collection_cards(
     return images
 
 
-def render_subscription_notice(
+def _classic_subscription_notice(
     heading: str,
     summary: str,
     item: dict,
@@ -673,3 +667,486 @@ def render_subscription_notice(
         _line(draw, bottom + 3, color=colors.ink, weight=3)
         images.append(_encode(image))
     return images
+
+
+# ---------------------------------------------------------------------------
+# 卡片样式与封面处理
+#
+# style: "classic"（古典纸张，默认）或 "showcase"（橱窗：深色底、封面为主角）
+# cover_mode: "original" 原色 / "soft" 柔和 / "ink" 墨印 / "hidden" 隐去
+# ---------------------------------------------------------------------------
+
+CARD_STYLES = ("classic", "showcase")
+COVER_MODES = ("original", "soft", "ink", "hidden")
+_COVER_MODE = contextvars.ContextVar("comic_card_cover_mode", default="original")
+_COVER_TONES = contextvars.ContextVar("comic_card_cover_tones", default=(INK, PAPER, RED))
+
+
+_NO_LINE_START = set("，。、；：！？）》」』”’…·.,;:!?)")
+
+
+def _wrap_k(value, width, size, role="bold", limit=2) -> list[str]:
+    """折行并避头：标点不放在行首，挪回上一行末尾。"""
+    lines = _wrap(value, width, size, role, limit)
+    for i in range(1, len(lines)):
+        while lines[i] and lines[i][0] in _NO_LINE_START and not lines[i - 1].endswith("…"):
+            lines[i - 1] += lines[i][0]
+            lines[i] = lines[i][1:]
+    return [line for line in lines if line]
+
+
+def _hex_mix(a: str, b: str, t: float) -> str:
+    ra, rb = ImageColor.getrgb(a)[:3], ImageColor.getrgb(b)[:3]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ra, rb))
+
+
+def _lum(value: str) -> float:
+    channels = [c / 255 for c in ImageColor.getrgb(value)[:3]]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _treat_cover(art: Image.Image, mode: str, tones: tuple[str, str, str]) -> Image.Image:
+    """按封面处理方式调色。tones = (墨色, 纸色, 强调色)。"""
+    ink, paper, accent = tones
+    if mode == "soft":
+        art = ImageEnhance.Color(art).enhance(0.42)
+        art = ImageEnhance.Contrast(art).enhance(0.9)
+        art = Image.blend(art, Image.new("RGB", art.size, paper), 0.2)
+    elif mode == "ink":
+        dark, light = (ink, paper) if _lum(ink) < _lum(paper) else (paper, ink)
+        gray = ImageOps.autocontrast(ImageOps.grayscale(art), cutoff=1)
+        mid = _hex_mix(_hex_mix(dark, light, 0.5), accent, 0.18)
+        art = ImageOps.colorize(gray, black=dark, white=light, mid=mid)
+    return art
+
+
+def _load_cover(payload: bytes | None, size: tuple[int, int], mode: str, tones) -> Image.Image | None:
+    if not payload or mode == "hidden":
+        return None
+    try:
+        with Image.open(io.BytesIO(payload)) as original:
+            art = ImageOps.exif_transpose(original).convert("RGB")
+            art = ImageOps.fit(art, size, method=Image.Resampling.LANCZOS)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    return _treat_cover(art, mode, tones)
+
+
+def _bookplate(size: tuple[int, int], title: str, fill: str, line: str, text: str) -> Image.Image:
+    """没有封面（或隐去封面）时的书签式扉页：边框 + 竖排书名前几个字。"""
+    width, height = size
+    block = Image.new("RGB", size, fill)
+    draw = ImageDraw.Draw(block)
+    inset = max(6, width // 11)
+    draw.rectangle((inset, inset, width - inset - 1, height - inset - 1), outline=line, width=2)
+    draw.rectangle(
+        (inset + 5, inset + 5, width - inset - 6, height - inset - 6),
+        outline=_hex_mix(fill, line, 0.45),
+        width=1,
+    )
+    chars = [c for c in (title or "").strip() if not c.isspace()]
+    count = 4 if height / width > 1.3 else 3
+    chars = chars[:count] or ["·"]
+    face = max(14, round(min(width * 0.34, (height - 4 * inset) / (len(chars) * 1.18))))
+    top = height / 2 - (len(chars) - 1) * face * 0.59
+    for i, char in enumerate(chars):
+        _label(draw, (width / 2, top + i * face * 1.18), char, face, text, "book", "mm")
+    return block
+
+
+# ---------------------------- 橱窗样式 ----------------------------
+
+SC_BG = "#141418"
+SC_SURFACE = "#1f2027"
+SC_LINE = "#2e2f38"
+SC_TEXT = "#f3f0ea"
+SC_MUTED = "#a6a29a"
+SC_PAD = 48
+
+
+@dataclass(frozen=True)
+class _Showcase:
+    accent: str
+    accent_text: str
+    label: str
+    tones: tuple[str, str, str]
+
+
+def _showcase(number_color: str) -> _Showcase:
+    accent = number_color
+    if _lum(accent) < 0.06:
+        accent = _hex_mix(accent, "#ffffff", 0.3)
+    accent_text = "#16110a" if _lum(accent) > 0.4 else "#ffffff"
+    label = accent if _lum(accent) > 0.2 else _hex_mix(accent, "#ffffff", 0.42)
+    return _Showcase(accent, accent_text, label, ("#101014", "#efe9dd", accent))
+
+
+def _sc_canvas(height: int):
+    image = Image.new("RGB", (WIDTH, height), SC_BG)
+    return image, ImageDraw.Draw(image)
+
+
+def _sc_rounded_paste(image, block, xy, radius):
+    w, h = block.size
+    mask = Image.new("L", (w * 3, h * 3))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * 3 - 1, h * 3 - 1), radius=radius * 3, fill=255)
+    image.paste(block, xy, mask.resize((w, h), Image.Resampling.LANCZOS))
+
+
+def _sc_cover(image, xy, size, payload, title, theme: _Showcase, mode: str, radius=14):
+    block = _load_cover(payload, size, mode, theme.tones)
+    if block is None:
+        tones = ("#3b2f52", "#24414f", "#55283a", "#2f4a3a", "#57442a")
+        fill = tones[sum(map(ord, title or "·")) % len(tones)]
+        block = _bookplate(size, title, fill, "#c9a45c", "#f3ead8")
+    _sc_rounded_paste(image, block, xy, radius)
+
+
+def _sc_backdrop(image, payload, title, theme: _Showcase, mode: str, height: int):
+    """页头背景：放大模糊的封面（隐去时用强调色渐变），向下渐隐到底色。"""
+    art = _load_cover(payload, (WIDTH // 4, height // 4), mode, theme.tones)
+    if art is None:
+        art = Image.new("RGB", (WIDTH // 4, height // 4), _hex_mix(theme.accent, SC_BG, 0.55))
+    art = art.resize((WIDTH, height), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(26))
+    art = Image.blend(art, Image.new("RGB", art.size, SC_BG), 0.52)
+    fade = Image.linear_gradient("L").resize((WIDTH, height))
+    image.paste(Image.new("RGB", (WIDTH, height), SC_BG), (0, 0))
+    image.paste(art, (0, 0), ImageOps.invert(fade))
+
+
+def _sc_header(draw, theme: _Showcase, kicker: str, heading: str, right: str = "", y: int = 44):
+    _label(draw, (SC_PAD, y), kicker, 30, theme.label, "bold")
+    if right:
+        _label(draw, (WIDTH - SC_PAD, y + 4), right, 28, SC_MUTED, anchor="rt")
+    title = (_wrap_k(heading, WIDTH - 2 * SC_PAD, 60, "bold", 1) or [kicker])[0]
+    _label(draw, (SC_PAD, y + 50), title, 60, SC_TEXT, "bold")
+    return y + 140
+
+
+def _sc_badge(draw, center, text, theme: _Showcase, radius=32):
+    cx, cy = center
+    draw.ellipse((cx - radius - 3, cy - radius - 3, cx + radius + 3, cy + radius + 3), fill=SC_BG)
+    draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=theme.accent)
+    size = 32 if text.isdigit() and len(text) <= 2 else 26 if text.isdigit() else 22
+    _label(draw, (cx, cy + 1), text, size, theme.accent_text, "bold", "mm")
+
+
+def _sc_pill(draw, x, y, text, size=24, fill=SC_SURFACE, color=SC_MUTED):
+    face = _font(size)
+    width = round(_width(text, face)) + 24
+    draw.rounded_rectangle((x, y, x + width, y + size + 18), radius=(size + 18) // 2, fill=fill)
+    _label(draw, (x + width // 2, y + (size + 18) // 2 + 1), text, size, color, anchor="mm")
+    return x + width + 8
+
+
+def _sc_footer(draw, y, text, theme: _Showcase):
+    face = _font(30, "bold")
+    width = round(_width(text, face)) + 80
+    x = (WIDTH - width) // 2
+    draw.rounded_rectangle((x, y, x + width, y + 64), radius=32, fill=SC_SURFACE, outline=theme.accent, width=2)
+    _label(draw, (WIDTH // 2, y + 33), text, 30, SC_TEXT, "bold", "mm")
+    return y + 64
+
+
+SC_COLS = 3
+SC_GAP = 28
+SC_COL_W = (WIDTH - 2 * SC_PAD - (SC_COLS - 1) * SC_GAP) // SC_COLS
+SC_COVER_H = round(SC_COL_W * 1.42)
+
+
+def _sc_grid(image, draw, y, rows, theme: _Showcase, mode: str):
+    """封面墙：三列，封面左上角编号角标，底部压来源。返回下一行的 y。"""
+    for start in range(0, len(rows), SC_COLS):
+        chunk = rows[start : start + SC_COLS]
+        heights = []
+        for col, row in enumerate(chunk):
+            x = SC_PAD + col * (SC_COL_W + SC_GAP)
+            title = str(row.get("title") or "未命名漫画")
+            _sc_cover(image, (x, y), (SC_COL_W, SC_COVER_H), row.get("cover"), title, theme, mode)
+            shade = Image.linear_gradient("L").resize((SC_COL_W, 96))
+            bottom = Image.new("RGB", (SC_COL_W, 96), "#000000")
+            image.paste(bottom, (x, y + SC_COVER_H - 96), shade.point(lambda v: v * 0.75))
+            if source := str(row.get("source") or "").strip():
+                _label(draw, (x + 16, y + SC_COVER_H - 18), source, 24, "#f3f0ea", anchor="lb")
+            if badge := row.get("badge"):
+                _sc_badge(draw, (x + 40, y + 40), badge, theme)
+            ty = y + SC_COVER_H + 16
+            for line in _wrap_k(title, SC_COL_W, 32, "bold", 2):
+                _label(draw, (x, ty), line, 32, SC_TEXT, "bold")
+                ty += 42
+            if meta := (_wrap_k(row.get("meta"), SC_COL_W, 24, "regular", 1) or [""])[0]:
+                _label(draw, (x, ty + 4), meta, 24, SC_MUTED)
+                ty += 36
+            if count := (
+                _wrap_k(row.get("count_label"), SC_COL_W, 24, "regular", 1) or [""]
+            )[0]:
+                _label(draw, (x, ty + 4), count, 24, SC_MUTED)
+                ty += 36
+            tags = [str(t) for t in (row.get("tags") or []) if str(t).strip()]
+            if tags:
+                tx = x
+                for tag in tags[:3]:
+                    tag = (_wrap_k(tag, 120, 22, "regular", 1) or [""])[0]
+                    if tx + _width(tag, _font(22)) + 24 > x + SC_COL_W:
+                        break
+                    tx = _sc_pill(draw, tx, ty + 8, tag, 22)
+                ty += 50
+            heights.append(ty - y)
+        y += max(heights) + 40
+    return y
+
+
+def _sc_grid_height(rows) -> int:
+    total = 0
+    for start in range(0, len(rows), SC_COLS):
+        chunk = rows[start : start + SC_COLS]
+        best = 0
+        for row in chunk:
+            h = SC_COVER_H + 16 + 42 * len(_wrap_k(str(row.get("title") or "未命名漫画"), SC_COL_W, 32, "bold", 2))
+            h += 36 if row.get("meta") else 0
+            h += 36 if row.get("count_label") else 0
+            h += 50 if row.get("tags") else 0
+            best = max(best, h)
+        total += best + 40
+    return total
+
+
+def _sc_meta(item) -> str:
+    creator = item.get("author") or item.get("artist")
+    values = [item.get("jm"), creator]
+    return " · ".join(str(v).strip() for v in values if v and str(v).strip())
+
+
+def _showcase_search(subtitle, entries, *, background=PAPER, number_color=RED, cover_mode="original"):
+    theme = _showcase(number_color)
+    images = []
+    total = len(entries)
+    for offset in range(0, total, WORKS_PER_CARD):
+        page = entries[offset : offset + WORKS_PER_CARD]
+        rows = [
+            {
+                "title": item.get("title") or "未命名漫画",
+                "cover": item.get("cover"),
+                "source": item.get("source_label"),
+                "badge": f"{offset + i + 1:02d}",
+                "meta": _sc_meta(item),
+                "count_label": item.get("count_label"),
+                "tags": item.get("tags") or [],
+            }
+            for i, item in enumerate(page)
+        ]
+        height = 200 + _sc_grid_height(rows) + 130
+        image, draw = _sc_canvas(height)
+        pages = (total + WORKS_PER_CARD - 1) // WORKS_PER_CARD
+        right = f"{total} 部作品" + (f" · {offset // WORKS_PER_CARD + 1}/{pages}" if pages > 1 else "")
+        y = _sc_header(draw, theme, "搜索结果", subtitle or "漫画", right)
+        y = _sc_grid(image, draw, y + 12, rows, theme, cover_mode)
+        _sc_footer(draw, y + 10, "回复编号，查看章节或开始阅读", theme)
+        images.append(_encode(image))
+    return images
+
+
+def _showcase_collection(section, heading, summary, entries, *, footer="", first_page=1, page_count=None,
+                         background=PAPER, number_color=RED, cover_mode="original"):
+    theme = _showcase(number_color)
+    page_count = page_count or (len(entries) + WORKS_PER_CARD - 1) // WORKS_PER_CARD
+    images = []
+    for offset in range(0, len(entries), WORKS_PER_CARD):
+        page = first_page + offset // WORKS_PER_CARD
+        rows = []
+        for row in entries[offset : offset + WORKS_PER_CARD]:
+            index, mark = row.get("index"), row.get("mark")
+            rows.append(
+                {
+                    "title": row.get("title") or "未命名漫画",
+                    "cover": row.get("cover"),
+                    "source": row.get("source_label"),
+                    "badge": f"{index:02d}" if index is not None else (str(mark) if mark else None),
+                    "meta": row.get("detail") or _sc_meta(row),
+                    "count_label": None if row.get("detail") else row.get("count_label"),
+                    "tags": row.get("tags") or [],
+                }
+            )
+        height = 200 + (44 if summary else 0) + _sc_grid_height(rows) + (130 if footer else 40)
+        image, draw = _sc_canvas(height)
+        right = f"{page} / {page_count}" if page_count > 1 else ""
+        y = _sc_header(draw, theme, section, heading, right)
+        if summary:
+            _label(draw, (SC_PAD, y - 6), (_wrap_k(summary, WIDTH - 2 * SC_PAD, 28, "regular", 1) or [""])[0], 28, SC_MUTED)
+            y += 44
+        y = _sc_grid(image, draw, y + 12, rows, theme, cover_mode)
+        if footer:
+            _sc_footer(draw, y + 10, footer, theme)
+        images.append(_encode(image))
+    return images
+
+
+def _sc_hero(image, draw, theme, item, kicker, heading, right, cover_mode, y_top=0):
+    """大封面页头：模糊封面做底，左侧封面，右侧书名与信息。返回页头底部 y。"""
+    hero_h = 520
+    _sc_backdrop(image, item.get("cover"), item.get("title") or "", theme, cover_mode, hero_h)
+    _label(draw, (SC_PAD, 44), kicker, 30, theme.label, "bold")
+    if right:
+        _label(draw, (WIDTH - SC_PAD, 48), right, 28, SC_MUTED, anchor="rt")
+    cw, ch = 240, 340
+    _sc_cover(image, (SC_PAD, 112), (cw, ch), item.get("cover"), item.get("title") or "", theme, cover_mode)
+    tx = SC_PAD + cw + 36
+    avail = WIDTH - SC_PAD - tx
+    ty = 120
+    if heading:
+        _label(draw, (tx, ty), (_wrap_k(heading, avail, 30, "bold", 1) or [""])[0], 30, theme.label, "bold")
+        ty += 50
+    for line in _wrap_k(item.get("title") or "未命名漫画", avail, 52, "bold", 2):
+        _label(draw, (tx, ty), line, 52, SC_TEXT, "bold")
+        ty += 64
+    for line in _wrap_k(item.get("detail") or _meta_line(item), avail, 28, "regular", 1):
+        _label(draw, (tx, ty + 6), line, 28, SC_MUTED)
+        ty += 44
+    chips = [str(t) for t in ([item.get("status")] if item.get("status") else []) + list(item.get("tags") or []) if str(t).strip()]
+    px = tx
+    for chip in chips[:5]:
+        chip = (_wrap_k(chip, 160, 24, "regular", 1) or [""])[0]
+        if px + _width(chip, _font(24)) + 24 > WIDTH - SC_PAD:
+            break
+        px = _sc_pill(draw, px, ty + 10, chip, 24, fill="#00000066", color=SC_TEXT)
+    ty += 60
+    for line in _wrap_k(item.get("synopsis"), avail, 26, "regular", 2):
+        _label(draw, (tx, ty + 6), line, 26, SC_MUTED)
+        ty += 38
+    return max(112 + ch, ty) + 36
+
+
+def _meta_line(item) -> str:
+    values = [item.get("source_label"), item.get("jm"), item.get("author") or item.get("artist"), item.get("count_label")]
+    return " · ".join(str(v).strip() for v in values if v and str(v).strip())
+
+
+def _showcase_chapters(work, pages, page_count, *, background=PAPER, number_color=RED, cover_mode="original"):
+    theme = _showcase(number_color)
+    images = []
+    remaining = page_count - pages[-1][0] if pages else 0
+    row_h = 84
+    for page, entries in pages:
+        first = page == 1
+        top = 560 if first else 200
+        height = top + 56 + row_h * len(entries) + 140
+        image, draw = _sc_canvas(height)
+        right = f"第 {page} / {page_count} 页"
+        if first:
+            y = _sc_hero(image, draw, theme, work, "章节目录", "", right, cover_mode)
+        else:
+            y = _sc_header(draw, theme, "章节目录", work.get("title") or "未命名漫画", right) + 10
+        _label(draw, (SC_PAD, y), "编号", 24, SC_MUTED)
+        _label(draw, (SC_PAD + 110, y), "章节", 24, SC_MUTED)
+        _label(draw, (WIDTH - SC_PAD, y), "章节 ID", 24, SC_MUTED, anchor="rt")
+        y += 44
+        for index, chapter in enumerate(entries):
+            ry = y + index * row_h
+            draw.rounded_rectangle((SC_PAD - 12, ry, WIDTH - SC_PAD + 12, ry + row_h - 10), radius=14, fill=SC_SURFACE)
+            cy = ry + (row_h - 10) // 2
+            _label(draw, (SC_PAD + 70, cy), f"{chapter['index']:02d}", 40, theme.label, "bold", "rm")
+            cid = str(chapter.get("id") if chapter.get("id") is not None else "—")
+            id_w = _width(cid, _font(28, "mono"))
+            _label(draw, (WIDTH - SC_PAD, cy), cid, 28, SC_MUTED, "mono", "rm")
+            right_x = WIDTH - SC_PAD - id_w - 24
+            if version := chapter.get("version"):
+                chip = (_wrap_k(version, 150, 24, "regular", 1) or [""])[0]
+                cw = round(_width(chip, _font(24))) + 24
+                draw.rounded_rectangle((right_x - cw, cy - 19, right_x, cy + 19), radius=19, outline=theme.accent, width=2)
+                _label(draw, (right_x - cw // 2, cy + 1), chip, 24, theme.label, anchor="mm")
+                right_x -= cw + 16
+            title_x = SC_PAD + 110
+            title_lines = _wrap_k(chapter["label"], right_x - title_x, 34, "bold", 2)
+            title_y = cy - (len(title_lines) - 1) * 18
+            for line in title_lines:
+                _label(draw, (title_x, title_y), line, 34, SC_TEXT, "bold", "lm")
+                title_y += 36
+        foot = y + len(entries) * row_h + 20
+        hint = "回复章节编号选择 · 回复目录下一页继续查看" if remaining else "回复编号选择章节 · 同话多版本可用 ID 区分"
+        _sc_footer(draw, foot, hint, theme)
+        images.append(_encode(image))
+    return images
+
+
+def _showcase_notice(heading, summary, item, chapters, *, background=PAPER, number_color=RED, cover_mode="original"):
+    theme = _showcase(number_color)
+    page_size = 12
+    page_count = max(1, (len(chapters) + page_size - 1) // page_size)
+    images = []
+    for page in range(1, page_count + 1):
+        start = (page - 1) * page_size
+        labels = chapters[start : start + page_size]
+        first = page == 1
+        top = 560 if first else 200
+        height = top + (80 + 74 * len(labels) if labels else 0) + 50
+        image, draw = _sc_canvas(height)
+        right = f"{page} / {page_count}" if page_count > 1 else ""
+        if first:
+            y = _sc_hero(image, draw, theme, item, "漫画订阅", heading, right, cover_mode)
+        else:
+            y = _sc_header(draw, theme, "漫画订阅", heading, right) + 10
+        if labels:
+            _label(draw, (SC_PAD, y), "更新章节", 30, SC_TEXT, "bold")
+            if summary:
+                _sc_pill(draw, SC_PAD + 150, y - 4, summary, 24, fill=theme.accent, color=theme.accent_text)
+            y += 62
+            for index, label in enumerate(labels, start + 1):
+                draw.rounded_rectangle((SC_PAD - 12, y, WIDTH - SC_PAD + 12, y + 62), radius=14, fill=SC_SURFACE)
+                _label(draw, (SC_PAD + 56, y + 32), f"{index:02d}", 32, theme.label, "bold", "rm")
+                text = (_wrap_k(label, WIDTH - 2 * SC_PAD - 90, 30, "bold", 1) or ["—"])[0]
+                _label(draw, (SC_PAD + 84, y + 32), text, 30, SC_TEXT, "bold", "lm")
+                y += 74
+        images.append(_encode(image))
+    return images
+
+
+# ---------------------------- 对外入口 ----------------------------
+
+def _options(kwargs) -> tuple[str, str]:
+    style = str(kwargs.pop("style", "classic") or "classic")
+    mode = str(kwargs.pop("cover_mode", "original") or "original")
+    return (style if style in CARD_STYLES else "classic"), (mode if mode in COVER_MODES else "original")
+
+
+def _classic(renderer, args, kwargs, mode):
+    colors = _palette(kwargs.get("background", PAPER), kwargs.get("number_color", RED))
+    token_mode = _COVER_MODE.set(mode)
+    token_tones = _COVER_TONES.set((colors.ink, colors.paper, colors.accent))
+    try:
+        return renderer(*args, **kwargs)
+    finally:
+        _COVER_MODE.reset(token_mode)
+        _COVER_TONES.reset(token_tones)
+
+
+def render_search_cards(*args, **kwargs) -> list[bytes]:
+    """搜索结果卡片。额外参数 style、cover_mode 见模块说明。"""
+    style, mode = _options(kwargs)
+    if style == "showcase":
+        return _showcase_search(*args, cover_mode=mode, **kwargs)
+    return _classic(_classic_search_cards, args, kwargs, mode)
+
+
+def render_chapter_cards(*args, **kwargs) -> list[bytes]:
+    """章节目录卡片。额外参数 style、cover_mode 见模块说明。"""
+    style, mode = _options(kwargs)
+    if style == "showcase":
+        return _showcase_chapters(*args, cover_mode=mode, **kwargs)
+    return _classic(_classic_chapter_cards, args, kwargs, mode)
+
+
+def render_collection_cards(*args, **kwargs) -> list[bytes]:
+    """书架与订阅列表卡片。额外参数 style、cover_mode 见模块说明。"""
+    style, mode = _options(kwargs)
+    if style == "showcase":
+        return _showcase_collection(*args, cover_mode=mode, **kwargs)
+    return _classic(_classic_collection_cards, args, kwargs, mode)
+
+
+def render_subscription_notice(*args, **kwargs) -> list[bytes]:
+    """订阅确认与更新卡片。额外参数 style、cover_mode 见模块说明。"""
+    style, mode = _options(kwargs)
+    if style == "showcase":
+        return _showcase_notice(*args, cover_mode=mode, **kwargs)
+    return _classic(_classic_subscription_notice, args, kwargs, mode)

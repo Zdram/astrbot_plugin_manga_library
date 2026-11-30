@@ -7,16 +7,9 @@
   },
   "default_source": {
     "description": "默认漫画源",
-    "hint": "未指定源时使用该源搜索。可选：禁漫天堂、哔咔漫画、拷贝漫画、E-Hentai(E站)、ExHentai(里站)。也可在对话中用 suwayomi_sources 切换，切换结果会持久保存并覆盖这里的默认值。",
+    "hint": "填写 Suwayomi 中已安装的漫画源名称或源 ID。管理面板会自动列出可用源，也可在对话中用 suwayomi_sources 切换。原有默认源被移除时，搜索会使用一个当前可用源。",
     "type": "string",
-    "default": "禁漫天堂",
-    "options": [
-      "禁漫天堂",
-      "哔咔漫画",
-      "拷贝漫画",
-      "E-Hentai",
-      "ExHentai"
-    ]
+    "default": "禁漫天堂"
   },
   "download_format": {
     "description": "默认下载格式",
@@ -92,7 +85,7 @@
   },
   "subscription_push_enabled": {
     "description": "订阅更新自动推送",
-    "hint": "关闭后后台只记录新章节，不主动发消息；仍可用 suwayomi_subscribe 的 check 手动检查。",
+    "hint": "关闭后后台不发送通知，待推送的更新保留到重新开启，或通过 suwayomi_subscribe 的 check 手动检查。",
     "type": "bool",
     "default": true
   },
@@ -104,7 +97,7 @@
   },
   "card_badge_color": {
     "description": "卡片底色",
-    "hint": "用于全部漫画卡片的背景。默认 #f4efe6。",
+    "hint": "用于古典卡片的背景，默认 #f4efe6。橱窗卡片使用固定深色底。",
     "type": "string",
     "default": "#f4efe6"
   },
@@ -113,6 +106,34 @@
     "hint": "用于全部漫画卡片的序号和强调色。默认 #b93928。",
     "type": "string",
     "default": "#b93928"
+  },
+  "card_style": {
+    "description": "卡片样式",
+    "hint": "古典：纸张风格，与面板一致；橱窗：深色底，封面放大做主角，适合封面颜色鲜艳的漫画。",
+    "type": "string",
+    "default": "古典",
+    "options": [
+      "古典",
+      "橱窗"
+    ]
+  },
+  "card_cover_mode": {
+    "description": "封面处理",
+    "hint": "原色：保持原样；柔和：降低饱和度并叠一层纸色；墨印：转成墨色双色调；隐去：不显示封面，改为竖排书名扉页。",
+    "type": "string",
+    "default": "原色",
+    "options": [
+      "原色",
+      "柔和",
+      "墨印",
+      "隐去"
+    ]
+  },
+  "card_hide_cover_in_group": {
+    "description": "群聊隐去封面",
+    "hint": "默认关闭。开启后，群聊卡片隐藏封面，私聊按“封面处理”显示。",
+    "type": "bool",
+    "default": false
   },
   "request_timeout": {
     "description": "Suwayomi 请求超时(秒)",
