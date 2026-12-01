@@ -237,7 +237,7 @@ def _meta(draw, x, y, item, color, size=37):
     creator = item.get("author") or item.get("artist")
     values = [
         item.get("source_label"),
-        item.get("jm"),
+        item.get("code"),
         creator,
         item.get("count_label"),
     ]
@@ -932,7 +932,7 @@ def _sc_grid_height(rows) -> int:
 
 def _sc_meta(item) -> str:
     creator = item.get("author") or item.get("artist")
-    values = [item.get("jm"), creator]
+    values = [item.get("code"), creator]
     return " · ".join(str(v).strip() for v in values if v and str(v).strip())
 
 
@@ -1036,7 +1036,7 @@ def _sc_hero(image, draw, theme, item, kicker, heading, right, cover_mode, y_top
 
 
 def _meta_line(item) -> str:
-    values = [item.get("source_label"), item.get("jm"), item.get("author") or item.get("artist"), item.get("count_label")]
+    values = [item.get("source_label"), item.get("code"), item.get("author") or item.get("artist"), item.get("count_label")]
     return " · ".join(str(v).strip() for v in values if v and str(v).strip())
 
 

@@ -86,7 +86,7 @@ const FIELDS = [
   { key: "search_limit", label: "搜索默认条数", type: "number", min: 1, max: 20, hint: "普通搜索与热榜默认返回条数。" },
   { key: "global_search_per_source", label: "全局搜索每源条数", type: "number", min: 1, max: 20, hint: "全局搜索时每个源的结果上限，所有源合计仍受总条数限制。" },
   { key: "seen_ids_max", label: "搜索查重记录上限", type: "number", min: 100, max: 10000, hint: "标签/画师搜索换一批时记住已展示漫画 ID 的最大条数，默认 3000，超出丢最旧。" },
-  { key: "blocked_tags", label: "屏蔽标签", type: "textarea", companion: "blocked_tags_exact", placeholder: "例如：猎奇、NTR/寝取/netorare",
+  { key: "blocked_tags", label: "屏蔽标签", type: "textarea", companion: "blocked_tags_exact", placeholder: "例如：恐怖、血腥/グロ/gore",
     hint: "带这些标签的作品不出现在搜索、热榜、随机抽取和订阅推送里。逗号或换行分隔，同一标签的几种叫法用 / 连起来，不分繁简和大小写。关掉「匹配标签完全相同」后，标签包含屏蔽词也会屏蔽。" },
   { key: "blocked_tags_exact", label: "匹配标签完全相同", type: "switch", inline: true, hint: "" },
   { key: "image_threshold", label: "图片模式询问阈值", type: "number", min: 1, suffix: " 页", hint: "图片模式下超过该页数先询问格式。" },
@@ -1393,9 +1393,10 @@ async function clearCache() {
   }
 }
 
-/* 检索：右页分栏（源目录 / 试搜 / 近期检索） */
-const SEARCH_TABS = [["sources", "源目录"], ["try", "试搜"], ["log", "近期检索"]];
-const SEARCH_KIND_NAMES = { title: "书名", tag: "标签", artist: "画师", author: "作者", jm: "禁漫号", trending: "热榜", auto: "自动" };
+/* 检索：右页分栏（源目录 / 试搜 / 近期检索 / 插件） */
+const SEARCH_TABS = [["sources", "源目录"], ["try", "试搜"], ["log", "近期检索"], ["plugins", "插件"]];
+const SEARCH_KIND_NAMES = { title: "书名", tag: "标签", artist: "画师", author: "作者", code: "编号", jm: "编号", trending: "热榜", auto: "自动" };
+const pluginUi = { busy: false, message: "", ok: true, urlOpen: false, url: "" };
 let searchTab = "sources";
 const trial = { keyword: "", source: "", card: false, busy: false, message: "", ok: true, results: null, card_image: "", elapsed: null };
 let logClearArmed = 0;
@@ -1407,9 +1408,11 @@ function renderSearchAside(data = lastStatus) {
   let html = '<div class="seg panel-tabs" role="tablist" aria-label="检索附页">' + SEARCH_TABS.map(([id, label]) =>
     '<button type="button" role="tab" id="searchTab_' + id + '" data-search-tab="' + id + '" aria-controls="searchPanel" aria-selected="' +
     (id === searchTab) + '" tabindex="' + (id === searchTab ? "0" : "-1") + '">' + label +
-    (id === "log" && logCount ? ' <span class="tab-count">' + logCount + "</span>" : "") + "</button>").join("") + "</div>";
-  html += '<div class="search-panel" id="searchPanel" role="tabpanel" aria-labelledby="searchTab_' + searchTab + '">' +
-    (searchTab === "try" ? trialHtml(data) : searchTab === "log" ? searchLogHtml(data) : sourcesHtml(data)) + "</div>";
+    (id === "log" && logCount ? ' <span class="tab-count">' + logCount + "</span>" : "") +
+    (id === "plugins" && pluginCount(data) ? ' <span class="tab-count">' + pluginCount(data) + "</span>" : "") + "</button>").join("") + "</div>";
+  const body = searchTab === "try" ? trialHtml(data) : searchTab === "log" ? searchLogHtml(data)
+    : searchTab === "plugins" ? pluginsHtml(data) : sourcesHtml(data);
+  html += '<div class="search-panel" id="searchPanel" role="tabpanel" aria-labelledby="searchTab_' + searchTab + '">' + body + "</div>";
   aside.innerHTML = html;
   syncSourceRows();
   refreshSeenMemory(data);
@@ -1422,6 +1425,114 @@ function selectSearchTab(id, focus = false) {
   renderSearchAside();
   if (focus) $("searchTab_" + id)?.focus();
   if (id === "try" && !focus) $("tryKeyword")?.focus();
+}
+
+/* 插件：放在插件数据目录 plugins 文件夹里的 .toml 规则文件 */
+function pluginCount(data) {
+  const list = data.source_plugins?.plugins;
+  return Array.isArray(list) ? list.filter((p) => p.enabled && !p.error).length : 0;
+}
+
+function pluginsHtml(data) {
+  if (backendIsStale(data, "source_plugins")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const info = data.source_plugins || { plugins: [], dir: "" };
+  const list = Array.isArray(info.plugins) ? info.plugins : [];
+  const active = pluginCount(data);
+  let html = '<div class="log-head"><span>' + (list.length ? "已装 " + list.length + " 个插件 · " + active + " 个生效" : "还没有装插件") +
+    '</span><span class="plugin-actions"><button type="button" class="btn quiet" id="pluginImport"' + (pluginUi.busy ? " disabled" : "") +
+    '>导入文件</button><button type="button" class="btn quiet" id="pluginUrlToggle" aria-expanded="' + pluginUi.urlOpen + '"' +
+    (pluginUi.busy ? " disabled" : "") + '>从网址导入</button><button type="button" class="btn quiet" id="pluginReload"' + (pluginUi.busy ? " disabled" : "") +
+    '>重新读取</button><input type="file" id="pluginFile" accept=".toml" hidden></span></div>' +
+    (pluginUi.urlOpen ? '<div class="try-form plugin-url-form"><input class="control" id="pluginUrl" type="url" autocomplete="off" spellcheck="false" ' +
+      'placeholder="插件文件链接，GitHub 文件页面的链接也可以" aria-label="插件文件链接" value="' + esc(pluginUi.url) + '"><button type="button" class="btn primary" id="pluginUrlImport"' +
+      (pluginUi.busy ? " disabled" : "") + ">" + (pluginUi.busy ? "下载中…" : "导入") + "</button></div>" : "") +
+    '<p class="notice' + (pluginUi.message ? (pluginUi.ok ? " ok" : " error") : "") + '" id="pluginNotice" role="status">' + esc(pluginUi.message) + "</p>";
+  if (!list.length) {
+    html += '<p class="aside-empty">插件为漫画源提供专门优化，例如别名、日 / 周 / 月榜、汉化判断和外部榜单。把插件文件（.toml）放进下面的文件夹，或点「导入文件」「从网址导入」。</p>';
+  } else {
+    html += '<ol class="push-log plugin-list">' + list.map((p) => {
+      const state = p.error ? ["is-bad", "出错"] : p.enabled ? ["is-ok", "生效"] : ["", "停用"];
+      const parts = [p.file, p.sources?.length ? "适配：" + p.sources.join("、") : "", p.toplists?.length ? "榜单：" + p.toplists.join("、") : ""];
+      return '<li><div class="loan-head"><span class="plugin-name">' + esc(p.name) + "</span>" +
+        (p.version ? '<span class="loan-time">v' + esc(p.version) + "</span>" : "") +
+        '<span class="tag plugin-state ' + state[0] + '">' + state[1] + "</span>" +
+        '<button type="button" class="btn quiet plugin-toggle" data-plugin-toggle="' + esc(p.file) + '" data-enabled="' + (p.enabled ? "0" : "1") + '"' +
+        (pluginUi.busy ? " disabled" : "") + ">" + (p.enabled ? "停用" : "启用") + "</button></div>" +
+        (p.description ? '<div class="loan-meta">' + esc(p.description) + "</div>" : "") +
+        '<div class="loan-meta">' + esc(parts.filter(Boolean).join(" · ")) + "</div>" +
+        (p.error ? '<div class="loan-meta search-error">' + esc(p.error) + "</div>" : "") + "</li>";
+    }).join("") + "</ol>";
+  }
+  return html + '<p class="source-note">插件文件夹：<span class="plugin-dir">' + esc(info.dir || "插件数据目录/plugins") +
+    "</span>。插件只包含规则，不包含程序代码；文件放进去或改动后，约 10 秒内自动生效。</p>";
+}
+
+async function pluginAction(path, body, busyText) {
+  pluginUi.busy = true;
+  pluginUi.message = busyText;
+  pluginUi.ok = true;
+  renderSearchAside();
+  try {
+    const result = await call(path, { method: "POST", body: JSON.stringify(body) });
+    const data = result.data || {};
+    if (data.source_plugins) lastStatus.source_plugins = data.source_plugins;
+    pluginUi.message = data.message || result.message || "已完成。";
+    pluginUi.ok = true;
+    loadStatus();
+  } catch (error) {
+    pluginUi.message = friendlyError(error);
+    pluginUi.ok = false;
+  } finally {
+    pluginUi.busy = false;
+    if (searchTab === "plugins") renderSearchAside();
+  }
+}
+
+function importPluginUrl() {
+  const url = ($("pluginUrl")?.value || "").trim();
+  pluginUi.url = url;
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    pluginUi.message = "请填写以 http:// 或 https:// 开头的插件文件链接。";
+    pluginUi.ok = false;
+    renderSearchAside();
+    $("pluginUrl")?.focus();
+    return;
+  }
+  pluginAction("/plugins/import-url", { url }, "正在下载并检查插件…").then(() => {
+    if (pluginUi.ok) {
+      pluginUi.url = "";
+      pluginUi.urlOpen = false;
+      if (searchTab === "plugins") renderSearchAside();
+    } else {
+      $("pluginUrl")?.focus();
+    }
+  });
+}
+
+function importPluginFile(input) {
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  if (!/\.toml$/i.test(file.name)) {
+    pluginUi.message = "插件文件要以 .toml 结尾。";
+    pluginUi.ok = false;
+    renderSearchAside();
+    return;
+  }
+  if (file.size > 256 * 1024) {
+    pluginUi.message = "插件文件超过 256 KB。";
+    pluginUi.ok = false;
+    renderSearchAside();
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => pluginAction("/plugins/import", { file: file.name, content: String(reader.result || "") }, "正在导入…");
+  reader.onerror = () => {
+    pluginUi.message = "读不了这个文件。";
+    pluginUi.ok = false;
+    renderSearchAside();
+  };
+  reader.readAsText(file, "utf-8");
 }
 
 function sourcesHtml(data) {
@@ -1439,7 +1550,9 @@ function sourcesHtml(data) {
       '" aria-pressed="false"><span class="source-no" aria-hidden="true">' + pad2(index + 1) +
       '</span><span class="source-main"><span class="source-name">' + esc(source.label) + '<span class="tag source-default">默认</span>' +
       (source.adapted ? '<span class="tag source-adapted">专门适配</span>' : "") + '</span><span class="source-meta">' +
-      esc(meta.filter(Boolean).join(" · ")) + "</span></span>" +
+      esc(meta.filter(Boolean).join(" · ")) + "</span>" +
+      (source.ranking === false ? '<span class="source-meta source-warn" title="' + esc("这个源现在的筛选项：" + (source.ranking_note || "未知")) +
+        '">没认出日 / 周 / 月榜的筛选项，热榜改用热门列表</span>' : "") + "</span>" +
       (source.library == null ? "" : '<span class="source-count"><b>' + source.library + "</b> 册</span>") + "</button></li>";
   }).join("") + "</ol>";
   if (data.library_other) html += '<p class="source-note">另有 ' + data.library_other + " 册来自已经移除的漫画源。</p>";
@@ -1467,7 +1580,7 @@ function trialHtml(data) {
     html += '<ol class="try-list">' + trial.results.map((row, index) =>
       '<li><span class="source-no" aria-hidden="true">' + pad2(index + 1) + '</span><span class="source-main"><span class="try-title">' +
       esc(row.title) + '</span><span class="source-meta">' + esc([row.source_label + (row.untranslated ? "（未汉化）" : ""),
-        row.author, row.count_label, row.jm ? "JM" + row.jm : ""].filter(Boolean).join(" · ")) + "</span></span></li>").join("") + "</ol>";
+        row.author, row.count_label, row.code || ""].filter(Boolean).join(" · ")) + "</span></span></li>").join("") + "</ol>";
   }
   if (trial.ok && trial.hidden_note) html += '<p class="source-note try-hidden">' + esc(trial.hidden_note) + "</p>";
   if (!trial.card_image && !(trial.results && trial.results.length) && !trial.message) {
@@ -1945,6 +2058,18 @@ function wireAsides() {
       openCacheClear(target.dataset.cacheKind);
     } else if (target.dataset.searchTab) {
       selectSearchTab(target.dataset.searchTab);
+    } else if (target.id === "pluginImport") {
+      $("pluginFile")?.click();
+    } else if (target.id === "pluginUrlToggle") {
+      pluginUi.urlOpen = !pluginUi.urlOpen;
+      renderSearchAside();
+      if (pluginUi.urlOpen) $("pluginUrl")?.focus();
+    } else if (target.id === "pluginUrlImport") {
+      importPluginUrl();
+    } else if (target.id === "pluginReload") {
+      pluginAction("/plugins/reload", {}, "正在重新读取…");
+    } else if (target.dataset.pluginToggle) {
+      pluginAction("/plugins/toggle", { file: target.dataset.pluginToggle, enabled: target.dataset.enabled === "1" }, "正在切换…");
     } else if (target.id === "tryBtn") {
       runTrial();
     } else if (target.id === "tryCardOpen") {
@@ -1990,6 +2115,13 @@ function wireAsides() {
     if (event.target.id === "tryKeyword" && event.key === "Enter") {
       event.preventDefault();
       runTrial();
+    } else if (event.target.id === "pluginUrl" && event.key === "Enter") {
+      event.preventDefault();
+      importPluginUrl();
+    } else if (event.target.id === "pluginUrl" && event.key === "Escape") {
+      pluginUi.urlOpen = false;
+      renderSearchAside();
+      $("pluginUrlToggle")?.focus();
     } else if (event.target.dataset?.pushTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
       event.preventDefault();
       const ids = PUSH_TABS.map(([id]) => id);
@@ -2066,6 +2198,10 @@ $("configForm").addEventListener("input", (event) => {
   updateActions();
 });
 $("configForm").addEventListener("change", (event) => {
+  if (event.target.id === "pluginFile") {
+    importPluginFile(event.target);
+    return;
+  }
   syncControlText(event.target);
   updateActions();
 });

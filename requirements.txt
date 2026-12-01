@@ -1,2 +1,4 @@
 httpx>=0.28.1
 Pillow>=11.2.1
+tomli>=2.0; python_version < "3.11"
+regex>=2024.11.6
