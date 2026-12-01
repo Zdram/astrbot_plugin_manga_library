@@ -81,7 +81,7 @@ function normalizeBridgePayload(payload, method) {
 
 const FIELDS = [
   { key: "suwayomi_url", label: "服务地址", type: "text", hint: "GraphQL 与页面文件都从这里拼接。" },
-  { key: "default_source", label: "默认漫画源", type: "select", hint: "从 Suwayomi 读取。安装或移除漫画源后，点击「刷新状态」。" },
+  { key: "default_source", label: "默认漫画源", type: "select", hint: "「自动」使用 Suwayomi 列表里第一个已安装的源。安装或移除漫画源后，点击「刷新状态」。" },
   { key: "download_format", label: "默认下载格式", type: "select", options: ["pdf", "zip", "image"], hint: "未指定格式时的输出。" },
   { key: "search_limit", label: "搜索默认条数", type: "number", min: 1, max: 20, hint: "普通搜索与热榜默认返回条数。" },
   { key: "global_search_per_source", label: "全局搜索每源条数", type: "number", min: 1, max: 20, hint: "全局搜索时每个源的结果上限，所有源合计仍受总条数限制。" },
@@ -532,6 +532,11 @@ function unitText(field) {
   return parts.join(" · ");
 }
 
+function autoSourceLabel() {
+  const auto = (lastStatus.sources ?? []).find((source) => source.id === lastStatus.auto_source_id);
+  return auto ? auto.label : "";
+}
+
 function sourceOptions(value) {
   const sources = lastStatus.sources ?? [];
   const counts = new Map();
@@ -540,12 +545,14 @@ function sourceOptions(value) {
     id,
     label: counts.get(label) > 1 ? label + "（" + id + "）" : label,
   }));
-  if (!options.some((option) => option.id === value)) {
+  if (value && !options.some((option) => option.id === value)) {
     const suffix = !Array.isArray(lastStatus.sources)
       ? "源列表暂不可用"
       : options.length ? "当前搜索使用 " + lastStatus.default_source : "没有可用源";
-    options.unshift({ id: value, label: (value || "未设置") + "（" + suffix + "）" });
+    options.unshift({ id: value, label: value + "（" + suffix + "）" });
   }
+  const auto = autoSourceLabel();
+  options.unshift({ id: "", label: "自动" + (auto ? "（" + auto + "）" : "") });
   return options.map(({ id, label }) =>
     '<option value="' + esc(id) + '"' + (id === value ? ' selected' : '') + '>' +
     esc(label) + '</option>'
@@ -1218,19 +1225,89 @@ async function loadServerInfo(refresh) {
   }
 }
 
+const SPARK = { w: 300, h: 64, pad: 4 };
+let sparkState = { samples: [], top: 50, index: -1 };
+
+function sparkX(i, count) {
+  const { w, pad } = SPARK;
+  return count === 1 ? w / 2 : pad + (i * (w - pad * 2)) / (count - 1);
+}
+
 function sparkline(samples) {
   if (!samples.length) return "";
-  const w = 300, h = 64, pad = 4;
+  const { w, h, pad } = SPARK;
   const okMs = samples.filter((s) => s.ok).map((s) => s.ms);
   const top = Math.max(50, ...okMs);
-  const x = (i) => samples.length === 1 ? w / 2 : pad + (i * (w - pad * 2)) / (samples.length - 1);
+  const x = (i) => sparkX(i, samples.length);
   const y = (ms) => h - pad - (Math.min(ms, top) / top) * (h - pad * 2);
-  const points = samples.map((s, i) => s.ok ? x(i).toFixed(1) + "," + y(s.ms).toFixed(1) : null).filter(Boolean).join(" ");
+  sparkState = { samples, top, index: -1 };
+  const points = samples.map((s, i) => s.ok ? [x(i).toFixed(1), y(s.ms).toFixed(1)] : null).filter(Boolean);
+  const good = points.length === 1
+    ? '<circle class="spark-single" cx="' + points[0][0] + '" cy="' + points[0][1] + '" r="2.5"/>'
+    : points.length ? '<polyline points="' + points.map((point) => point.join(",")).join(" ") + '" class="spark-line" vector-effect="non-scaling-stroke"/>' : "";
   const bad = samples.map((s, i) => s.ok ? "" : '<line x1="' + x(i).toFixed(1) + '" x2="' + x(i).toFixed(1) + '" y1="' + pad + '" y2="' + (h - pad) +
     '" class="spark-bad" vector-effect="non-scaling-stroke"/>').join("");
   return '<svg class="sparkline" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none" role="img" aria-label="最近 ' + samples.length +
     ' 次请求的延迟走势，最高 ' + top + ' 毫秒"><line x1="0" x2="' + w + '" y1="' + (h - pad) + '" y2="' + (h - pad) + '" class="spark-base"/>' +
-    (points ? '<polyline points="' + points + '" class="spark-line" vector-effect="non-scaling-stroke"/>' : "") + bad + "</svg>";
+    good + bad + "</svg>";
+}
+
+function sparkWrap(samples) {
+  if (!samples.length) return "";
+  return '<div class="spark-wrap" tabindex="0" aria-label="请求延迟走势。鼠标移到图上，或按左右方向键，查看每次请求的耗时和时间">' +
+    sparkline(samples) + '<span class="spark-guide" hidden></span><span class="spark-dot" hidden></span>' +
+    '<div class="spark-tip" role="status" hidden></div></div>';
+}
+
+function secondsText(ts) {
+  const date = new Date(ts * 1000);
+  return clockText(ts) + ":" + pad2(date.getSeconds());
+}
+
+/* 悬停或方向键选中折线图上的一次请求，显示耗时、时间和请求内容 */
+function showSparkPoint(wrap, index) {
+  const { samples, top } = sparkState;
+  const sample = samples[index];
+  if (!sample) return hideSparkPoint(wrap);
+  if (sparkState.index === index) return;
+  sparkState.index = index;
+  const { w, h, pad } = SPARK;
+  const left = (sparkX(index, samples.length) / w) * 100;
+  const guide = wrap.querySelector(".spark-guide");
+  const dot = wrap.querySelector(".spark-dot");
+  const tip = wrap.querySelector(".spark-tip");
+  guide.hidden = false;
+  guide.style.left = left + "%";
+  dot.hidden = !sample.ok;
+  if (sample.ok) {
+    dot.style.left = left + "%";
+    dot.style.top = ((h - pad - (Math.min(sample.ms, top) / top) * (h - pad * 2)) / h) * 100 + "%";
+  }
+  tip.innerHTML = '<span class="spark-tip-head"><b' + (sample.ok ? "" : ' class="is-bad-text"') + ">" +
+    (sample.ok ? sample.ms + " 毫秒" : "失败") + "</b> · " + esc(secondsText(sample.at)) +
+    (sample.ok ? "" : " · 用时 " + sample.ms + " 毫秒") + '<span class="spark-tip-no">第 ' + (index + 1) + " / " + samples.length + " 次</span></span>" +
+    (sample.op ? '<span class="spark-tip-op">' + esc(sample.op) + "</span>" : "") +
+    (!sample.ok && sample.error ? '<span class="spark-tip-err">' + esc(sample.error) + "</span>" : "");
+  tip.hidden = false;
+  const width = wrap.clientWidth;
+  const tipWidth = tip.offsetWidth;
+  const center = (left / 100) * width;
+  tip.style.left = Math.max(0, Math.min(width - tipWidth, center - tipWidth / 2)) + "px";
+}
+
+function hideSparkPoint(wrap) {
+  sparkState.index = -1;
+  for (const node of wrap.querySelectorAll(".spark-guide, .spark-dot, .spark-tip")) node.hidden = true;
+}
+
+function sparkIndexAt(wrap, clientX) {
+  const count = sparkState.samples.length;
+  if (!count) return -1;
+  const rect = wrap.getBoundingClientRect();
+  const fraction = ((clientX - rect.left) / rect.width) * SPARK.w;
+  if (count === 1) return 0;
+  const step = (SPARK.w - SPARK.pad * 2) / (count - 1);
+  return Math.max(0, Math.min(count - 1, Math.round((fraction - SPARK.pad) / step)));
 }
 
 function connLogHtml(data) {
@@ -1239,8 +1316,8 @@ function connLogHtml(data) {
   if (!log.total) return '<p class="aside-empty">插件这次启动后还没有向 Suwayomi 发过请求。</p>';
   let html = '<dl class="check-grid"><div><dt>中位延迟</dt><dd>' + (log.median_ms ?? "—") + '<small>毫秒</small></dd></div><div><dt>最慢</dt><dd>' +
     (log.max_ms ?? "—") + '<small>毫秒</small></dd></div><div><dt>失败</dt><dd' + (log.failed ? ' class="is-bad-text"' : "") + ">" + log.failed +
-    "<small>共 " + log.total + " 次</small></dd></div></dl>" + sparkline(log.samples) +
-    '<p class="source-note">最近 ' + log.total + " 次请求，从左到右由旧到新，红色竖线是失败。只保存在内存里，重载插件后清空。</p>";
+    "<small>共 " + log.total + " 次</small></dd></div></dl>" + sparkWrap(log.samples) +
+    '<p class="source-note">最近 ' + log.total + " 次请求，从左到右由旧到新，越高越慢，红色竖线是失败；鼠标移到图上可看每次的耗时和时间。只保存在内存里，重载插件后清空。</p>";
   html += '<p class="kicker aside-kicker aside-sub">— 最近失败</p>';
   if (!log.failures.length) return html + '<p class="source-note">这段时间没有失败的请求。</p>';
   return html + '<ol class="push-log">' + log.failures.map((f) => '<li><div class="loan-head"><span class="tag search-kind">' + esc(f.op || "请求") +
@@ -1366,14 +1443,14 @@ function sourcesHtml(data) {
       (source.library == null ? "" : '<span class="source-count"><b>' + source.library + "</b> 册</span>") + "</button></li>";
   }).join("") + "</ol>";
   if (data.library_other) html += '<p class="source-note">另有 ' + data.library_other + " 册来自已经移除的漫画源。</p>";
-  return html + '<p class="source-note">点选一个源即可设为默认，保存配置后生效。</p>';
+  return html + '<p class="source-note">点选一个源即可设为默认；在左边下拉框选「自动」，则使用 Suwayomi 列表里第一个已安装的源。保存配置后生效。</p>';
 }
 
 function trialHtml(data) {
   if (backendIsStale(data, "search_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
   const sources = Array.isArray(data.sources) ? data.sources : [];
-  const current = sources.find((source) => source.id === $("cfg_default_source")?.value);
-  const options = [["", "默认源" + (current ? "（" + current.label + "）" : "")], ["全局", "全部漫画源"],
+  const current = sources.length ? data.default_source : "";
+  const options = [["", "默认源" + (current ? "（" + current + "）" : "")], ["全局", "全部漫画源"],
     ...sources.map((source) => [source.id, source.label])];
   let html = '<div class="try-form"><input class="control" id="tryKeyword" type="search" maxlength="60" autocomplete="off" placeholder="书名或关键词" aria-label="试搜关键词" value="' +
     esc(trial.keyword) + '"><select class="control" id="trySource" aria-label="试搜的漫画源">' + options.map(([id, label]) =>
@@ -1479,8 +1556,12 @@ async function clearSearchLog(button) {
 
 function syncSourceRows() {
   const value = $("cfg_default_source")?.value;
+  const fixed = (lastStatus.sources ?? []).some((source) => source.id === value);
+  const target = fixed ? value : lastStatus.auto_source_id;
   for (const row of document.querySelectorAll("#aside_search .source-row")) {
-    row.setAttribute("aria-pressed", String(row.dataset.sourceId === value));
+    row.setAttribute("aria-pressed", String(!!target && row.dataset.sourceId === target));
+    const tag = row.querySelector(".source-default");
+    if (tag) tag.textContent = fixed ? "默认" : "默认 · 自动";
   }
 }
 
@@ -1877,6 +1958,29 @@ function wireAsides() {
     } else if (target.id === "cardPreviewOpen") {
       openPreviewLightbox();
     }
+  });
+  $("configFields").addEventListener("pointermove", (event) => {
+    const wrap = event.target.closest?.(".spark-wrap");
+    if (wrap) showSparkPoint(wrap, sparkIndexAt(wrap, event.clientX));
+  });
+  $("configFields").addEventListener("pointerout", (event) => {
+    const wrap = event.target.closest?.(".spark-wrap");
+    if (wrap && !wrap.contains(event.relatedTarget) && document.activeElement !== wrap) hideSparkPoint(wrap);
+  });
+  $("configFields").addEventListener("keydown", (event) => {
+    const wrap = event.target.closest?.(".spark-wrap");
+    if (!wrap || !["ArrowLeft", "ArrowRight", "Home", "End", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    const last = sparkState.samples.length - 1;
+    if (event.key === "Escape") return hideSparkPoint(wrap);
+    const current = sparkState.index < 0 ? last : sparkState.index;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? last
+      : current + (sparkState.index < 0 ? 0 : event.key === "ArrowLeft" ? -1 : 1);
+    showSparkPoint(wrap, Math.max(0, Math.min(last, next)));
+  });
+  $("configFields").addEventListener("focusout", (event) => {
+    const wrap = event.target.closest?.(".spark-wrap");
+    if (wrap && !wrap.matches(":hover")) hideSparkPoint(wrap);
   });
   $("previewLightbox").addEventListener("click", () => $("previewLightbox").close());
   $("seenClearCancel").addEventListener("click", () => $("seenClearDialog").close());

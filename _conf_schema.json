@@ -7,9 +7,9 @@
   },
   "default_source": {
     "description": "默认漫画源",
-    "hint": "填写 Suwayomi 中已安装的漫画源名称或源 ID。管理面板会自动列出可用源，也可在对话中用 suwayomi_sources 切换。原有默认源被移除时，搜索会使用一个当前可用源。",
+    "hint": "留空会按 Suwayomi 的列表顺序选择第一个已安装的漫画源，只有本地漫画时使用本地漫画。也可以填写源名称或源 ID，管理面板会列出可用源，对话中可用 suwayomi_sources 切换。所选源被移除时，同样按自动规则选源。",
     "type": "string",
-    "default": "禁漫天堂"
+    "default": ""
   },
   "download_format": {
     "description": "默认下载格式",

@@ -11,7 +11,7 @@
 在聊天里搜漫画、看热榜、在线读、下章节、追更新 —— 由你自己的 Suwayomi 驱动的 AstrBot 漫画插件
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-1b5e4a?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
-[![Version](https://img.shields.io/badge/version-v1.6.1-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
+[![Version](https://img.shields.io/badge/version-v1.6.2-b93928?style=flat-square)](https://github.com/Zdram/astrbot_plugin_manga_library)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Suwayomi](https://img.shields.io/badge/backend-Suwayomi--Server-6b4fbb?style=flat-square)](https://github.com/Suwayomi/Suwayomi-Server)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
@@ -90,7 +90,7 @@
 | --- | --- |
 | Suwayomi 服务地址 | 默认 `http://127.0.0.1:4567` |
 | 认证方式 | `none` / `basic` / `jwt`，见[认证方式](#认证方式) |
-| 默认漫画源 | 未指定源时搜索用的源 |
+| 默认漫画源 | 未指定源时搜索用的源；默认「自动」，使用 Suwayomi 源列表里第一个已安装的源 |
 
 > [!TIP]
 > 地址是从 **AstrBot 进程所在的网络** 去访问的。如果 AstrBot 和 Suwayomi 在不同的 Docker 容器里，填 Suwayomi 的服务名和端口，例如 `http://suwayomi:4567`。
@@ -242,7 +242,7 @@
 
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `default_source` | `禁漫天堂` | 默认漫画源。可在管理面板选择，或填源名、源 ID。所选源不可用时，使用当前可用源 |
+| `default_source` | 空（自动） | 默认漫画源。留空时按 Suwayomi 的列表顺序选择第一个已安装的源，只有本地漫画时使用本地漫画。可在管理面板选择，或填源名、源 ID。所选源被移除时按自动规则选源 |
 | `search_limit` | `6` | 默认返回条数（上限 20） |
 | `global_search_per_source` | `3` | 全局搜索时每个源最多取几本 |
 | `seen_ids_max` | `3000` | 「换一批」去重记录上限 |
@@ -289,7 +289,7 @@
 | 书脊 | 内容 |
 | --- | --- |
 | 馆务 | 连接与认证：服务地址、认证方式、请求超时。旁边分「连接体检」「服务器」「连接记录」「缓存」四栏：体检用表单里正在填写的参数逐步测试连接；服务器页查看 Suwayomi 版本、可用更新和已安装扩展；连接记录列出近期请求的耗时和失败；缓存可查看占用并按类清理，阅读或下载进行中时相关临时文件会受保护，清理样张封面也会删除手动放入的封面 |
-| 检索 | 漫画搜索：默认漫画源、搜索条数、查重设置、屏蔽标签。旁边分「源目录」「试搜」「近期检索」三栏：源目录列出当前 Suwayomi 可用的漫画源，选择来源后需要保存设置；禁漫天堂、哔咔漫画、拷贝漫画、E 站有专门适配，其他已安装的源也能用。试搜可查看结果和卡片，并提示有几部因屏蔽标签被隐去；它不推进「换一批」，也不写入近期检索。近期检索保存在本机，最多 20 条，可清除。还能查看查重记录用量并清空，清空不影响订阅记录 |
+| 检索 | 漫画搜索：默认漫画源、搜索条数、查重设置、屏蔽标签。旁边分「源目录」「试搜」「近期检索」三栏：源目录列出当前 Suwayomi 可用的漫画源，专门适配过的禁漫天堂、哔咔漫画、拷贝漫画、E 站排在前面，其他已安装的源也能用；点选一个源设为默认，或在下拉框选「自动」，都需要保存设置。试搜可查看结果和卡片，并提示有几部因屏蔽标签被隐去；它不推进「换一批」，也不写入近期检索。近期检索保存在本机，最多 20 条，可清除。还能查看查重记录用量并清空，清空不影响订阅记录 |
 | 借阅 | 阅读与下载设置；旁边列出正在阅读的会话和等待选择格式的下载，可以「结束会话」或「撤下」待选记录 |
 | 通告 | 订阅推送设置（自动推送、免打扰时段、合并推送）。旁边分「巡查」「最近通告」「异常订阅」三栏，显示巡查进度、上次和下次检查时间、最近推送和失败状态；「立即检查」和「测试推送」的区别见[订阅与推送](#订阅与推送) |
 | 书卡 | 卡片展示设置；旁边实时预览搜索结果、章节目录和订阅更新卡片，可切换私聊 / 群聊场景、套用预设配色、点开看原尺寸 |

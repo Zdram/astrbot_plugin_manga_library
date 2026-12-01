@@ -1118,6 +1118,7 @@ def _dashboard_status_snapshot() -> dict[str, Any]:
     library_count = None
     library_by_source: dict[str, int] | None = None
     sources = None
+    auto = None
     try:
         try:
             data = _gql(
@@ -1138,14 +1139,16 @@ def _dashboard_status_snapshot() -> dict[str, Any]:
             )
             library = (data.get("data") or {}).get("mangas") or {}
         library_count = library.get("totalCount")
-        sources = _source_order(force=True)
+        raw_sources = _fetch_sources(force=True)
+        auto = _auto_source(raw_sources)
+        sources = _source_order(raw_sources)
         connected = True
         latency_ms = round((time.time() - started) * 1000)
     except Exception as exc:
         error = str(exc)[:300]
     configured = _configured_source()
-    selected = _find_source(configured, sources or [])
-    current = selected or next(iter(sources or []), None)
+    selected = _find_source(configured, sources or []) if configured else None
+    current = selected or auto
     config = _dashboard_snapshot()
     config["default_source"] = str(selected["id"]) if selected else configured
     return {
@@ -1174,6 +1177,7 @@ def _dashboard_status_snapshot() -> dict[str, Any]:
         "pending_jobs": len(_pending_jobs),
         "reading_sessions": len(_reading_sessions),
         "default_source": _source_label(current) if current else configured,
+        "auto_source_id": str(auto["id"]) if auto else "",
         "config": config,
         "dashboard_overrides": sorted(_dashboard_settings.keys()),
     }
@@ -1232,7 +1236,10 @@ def _dashboard_connection_log() -> dict[str, Any]:
     ok_ms = sorted(entry["ms"] for entry in log if entry["ok"])
     failures = [entry for entry in log if not entry["ok"]]
     return {
-        "samples": [{"at": e["at"], "ms": e["ms"], "ok": e["ok"]} for e in log],
+        "samples": [
+            {key: entry[key] for key in ("at", "ms", "ok", "op", "error")}
+            for entry in log
+        ],
         "median_ms": ok_ms[len(ok_ms) // 2] if ok_ms else None,
         "max_ms": ok_ms[-1] if ok_ms else None,
         "total": len(log),
@@ -1360,33 +1367,43 @@ def _find_source(name_or_id: str, sources: list[dict] | None = None) -> dict | N
 
 
 def _configured_source() -> str:
+    """用户选定的默认源；空字符串表示自动。"""
     state = _read_state()
     return (
         str(state.get("default_source") or "").strip()
-        or str(_cfg("default_source", "禁漫天堂")).strip()
-        or "禁漫天堂"
+        or str(_cfg("default_source", "") or "").strip()
+    )
+
+
+def _auto_source(sources: list[dict]) -> dict | None:
+    """自动选源：按 Suwayomi 返回的顺序取第一个已安装的源，只有本地漫画时才用它。"""
+    return next((s for s in sources if str(s.get("id")) != "0"), None) or next(
+        iter(sources), None
     )
 
 
 def _default_source_name() -> str:
     configured = _configured_source()
     try:
-        sources = _source_order()
+        sources = _fetch_sources()
     except Exception:
         return configured
-    source = _find_source(configured, sources) or next(iter(sources), None)
+    # 没有选定，或选定的源已被移除时，按自动规则选源。
+    source = (_find_source(configured, sources) if configured else None) or _auto_source(
+        sources
+    )
     if source is None:
         return configured
     label = _source_label(source)
     return label if _find_source(label, sources) == source else str(source["id"])
 
 
-def _source_order(force: bool = False) -> list[dict]:
+def _source_order(sources: list[dict] | None = None) -> list[dict]:
     priority = {sid: index for index, sid in enumerate(_KNOWN_SOURCE_IDS.values())}
     other = len(priority)
     priority["0"] = other + 1
     return sorted(
-        _fetch_sources(force),
+        _fetch_sources() if sources is None else sources,
         key=lambda source: priority.get(str(source["id"]), other),
     )
 
@@ -6581,7 +6598,8 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "查看本机 Suwayomi 已安装的漫画源，或切换默认搜索源。"
         "用户问“有哪些漫画源/默认源是什么”时用 action=list；"
-        "用户说“默认源改成某个源”时用 action=set 并填 source。"
+        "用户说“默认源改成某个源”时用 action=set 并填 source；"
+        "用户说“默认源改回自动”时用 action=set 并填 source=自动。"
         "设置会持久保存，重启插件后仍然生效。"
     )
     parameters: dict = Field(
@@ -6595,7 +6613,7 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
                 },
                 "source": {
                     "type": "string",
-                    "description": "set 时填写 Suwayomi 中已安装的源名或源 ID。",
+                    "description": "set 时填写 Suwayomi 中已安装的源名或源 ID；填“自动”表示按 Suwayomi 列表取第一个已安装的源。",
                 },
             },
             "required": ["action"],
@@ -6614,19 +6632,34 @@ class SuwayomiSourcesTool(FunctionTool[AstrAgentContext]):
                 return "请提供要切换的源名或源 ID。"
             if name.casefold() in ("全局", "全部", "所有", "all", "global"):
                 return "默认源必须是具体漫画源，不能设为全局。"
+            if name.casefold() in ("自动", "auto", "默认"):
+                ok, message = await asyncio.to_thread(
+                    _dashboard_save_settings, {"default_source": ""}
+                )
+                if not ok:
+                    return message
+                current = await asyncio.to_thread(_default_source_name)
+                if current:
+                    return f"默认漫画源已改回自动，当前使用：{current}。"
+                return "默认漫画源已改回自动。当前未能确认可用的漫画源。"
         try:
-            sources = await asyncio.to_thread(_source_order, True)
+            sources = await asyncio.to_thread(_fetch_sources, True)
         except Exception as exc:
             logger.exception("Could not list Suwayomi sources")
             return f"读取漫画源失败：{exc}"
         if not sources:
             return "Suwayomi 当前没有可用的漫画源。"
         if action == "list":
-            current = _find_source(_configured_source(), sources) or sources[0]
-            lines = [f"当前默认源：{_source_label(current)}"]
+            configured = _configured_source()
+            selected = _find_source(configured, sources) if configured else None
+            current = selected or _auto_source(sources)
+            lines = [
+                f"当前默认源：{_source_label(current)}"
+                + ("" if selected else "（自动：Suwayomi 列表里第一个已安装的源）")
+            ]
             lines.extend(
                 f"{_source_label(source)}（id={source['id']}，lang={source.get('lang') or '—'}）"
-                for source in sources
+                for source in _source_order(sources)
             )
             return "\n".join(lines)
         source = _find_source(name, sources)
