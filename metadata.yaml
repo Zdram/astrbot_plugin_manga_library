@@ -2,6 +2,6 @@ name: astrbot_plugin_manga_library
 display_name: 漫画图书馆
 desc: 让AI代理在本机Suwayomi中搜索漫画、查看日/周/月热榜、在线阅读、下载章节并订阅更新，支持禁漫JM号、全局搜索、汉化优先、认证和PDF/ZIP/图片输出
 help: 支持按漫画名、标签、作者、画师或JM号搜索；支持禁漫天堂/哔咔漫画/拷贝漫画热榜；默认下载第一话并优先熟肉，可输出PDF、ZIP或图片；支持 suwayomi_sources 列源与切换默认源、suwayomi_subscribe 订阅检查更新，以及 none/basic/jwt 认证。
-version: v1.6.0
+version: v1.6.1
 author: local
 repo: https://github.com/Zdram/astrbot_plugin_manga_library

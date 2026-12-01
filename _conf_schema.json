@@ -35,6 +35,18 @@
     "type": "int",
     "default": 3000
   },
+  "blocked_tags": {
+    "description": "屏蔽标签",
+    "hint": "带这些标签的作品不会出现在搜索、热榜、书架随机抽取和标签/画师订阅推送里；直接搜 JM 号不受影响。多个标签用逗号、顿号或换行隔开；同一个标签的不同叫法用 / 连起来，例如 NTR/寝取/netorare。比较时不分繁简体、全半角和大小写。",
+    "type": "text",
+    "default": ""
+  },
+  "blocked_tags_exact": {
+    "description": "匹配标签完全相同",
+    "hint": "默认开启：标签与屏蔽词完全相同才屏蔽。关闭后，标签里包含屏蔽词就屏蔽，例如屏蔽“血腥”也会挡住“轻度血腥”。",
+    "type": "bool",
+    "default": true
+  },
   "image_threshold": {
     "description": "图片模式询问阈值",
     "hint": "选择图片模式时，章节页数超过该值会先询问继续发图片、转 PDF 还是转 ZIP。",

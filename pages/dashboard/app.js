@@ -86,6 +86,9 @@ const FIELDS = [
   { key: "search_limit", label: "搜索默认条数", type: "number", min: 1, max: 20, hint: "普通搜索与热榜默认返回条数。" },
   { key: "global_search_per_source", label: "全局搜索每源条数", type: "number", min: 1, max: 20, hint: "全局搜索时每个源的结果上限，所有源合计仍受总条数限制。" },
   { key: "seen_ids_max", label: "搜索查重记录上限", type: "number", min: 100, max: 10000, hint: "标签/画师搜索换一批时记住已展示漫画 ID 的最大条数，默认 3000，超出丢最旧。" },
+  { key: "blocked_tags", label: "屏蔽标签", type: "textarea", companion: "blocked_tags_exact", placeholder: "例如：猎奇、NTR/寝取/netorare",
+    hint: "带这些标签的作品不出现在搜索、热榜、随机抽取和订阅推送里。逗号或换行分隔，同一标签的几种叫法用 / 连起来，不分繁简和大小写。关掉「匹配标签完全相同」后，标签包含屏蔽词也会屏蔽。" },
+  { key: "blocked_tags_exact", label: "匹配标签完全相同", type: "switch", inline: true, hint: "" },
   { key: "image_threshold", label: "图片模式询问阈值", type: "number", min: 1, suffix: " 页", hint: "图片模式下超过该页数先询问格式。" },
   { key: "images_per_message", label: "每条消息图片数", type: "number", min: 1, suffix: " 张", hint: "图片模式下每条消息最多附带的图片。" },
   { key: "read_batch_pages", label: "在线阅读默认每批发送页数", type: "number", min: 1, max: 20, suffix: " 页", hint: "默认 12 页。QQ 私聊和群聊都将整批图片合并为一条转发消息。" },
@@ -167,8 +170,8 @@ const CONFIG_GROUPS = [
     "suwayomi_url", "suwayomi_auth_mode", "request_timeout", "suwayomi_auth_username",
     "suwayomi_auth_password", "suwayomi_auth_token",
   ] },
-  { id: "search", spine: "检索", vol: "卷二", aside: true, label: "漫画搜索", desc: "默认从哪个源找书，一次列出多少本。", keys: [
-    "default_source", "search_limit", "global_search_per_source", "seen_ids_max",
+  { id: "search", spine: "检索", vol: "卷二", aside: true, label: "漫画搜索", desc: "默认从哪个源找书，一次列出多少本，哪些标签不想看。", keys: [
+    "default_source", "search_limit", "global_search_per_source", "seen_ids_max", "blocked_tags", "blocked_tags_exact",
   ] },
   { id: "reading", spine: "借阅", vol: "卷三", aside: true, label: "阅读与下载", desc: "控制下载输出，以及在线阅读时每批发送多少页。", keys: [
     "download_format", "download_concurrency", "read_batch_pages", "images_per_message",
@@ -569,6 +572,15 @@ function fieldHtml(field, config) {
       (value ? "开启" : "关闭") + '</span>';
   } else if (field.key === "default_source") {
     control = '<select class="control" ' + common + '>' + sourceOptions(value) + '</select>';
+  } else if (field.type === "textarea") {
+    const placeholder = field.placeholder ? ' placeholder="' + esc(field.placeholder) + '"' : "";
+    control = '<textarea class="control" rows="2" spellcheck="false"' + placeholder + ' ' + common + '>' + esc(value) + '</textarea>';
+    const extra = field.companion && fieldByKey.get(field.companion);
+    if (extra) {
+      control = '<div class="textarea-stack">' + control + '<label class="inline-switch"><span class="switch"><input type="checkbox" role="switch" id="cfg_' +
+        extra.key + '" name="' + extra.key + '"' + (config[extra.key] ? " checked" : "") +
+        '><span class="track" aria-hidden="true"></span></span>' + esc(extra.label) + '<span class="tag dirty">已改</span></label></div>';
+    }
   } else if (field.type === "select") {
     const options = value && !field.options.includes(value) ? [...field.options, value] : field.options;
     control = '<select class="control" ' + common + '>' +
@@ -589,7 +601,7 @@ function fieldHtml(field, config) {
     if (unit) control += '<span class="unit">' + esc(unit) + '</span>';
     if (field.type === "color") control += '<span class="unit" data-color-value>' + esc(value) + '</span>';
   }
-  return '<div class="field" data-key="' + field.key + '"><div class="field-text">' + label + hint +
+  return '<div class="field" data-key="' + field.key + '"' + (field.companion ? ' data-also="' + field.companion + '"' : "") + '><div class="field-text">' + label + hint +
     '</div><div class="field-control">' + control + '</div></div>';
 }
 
@@ -631,7 +643,8 @@ function renderConfig(config, overrides) {
   lastConfig = config;
   lastOverrides = overrides;
   $("configFields").innerHTML = CONFIG_GROUPS.map((group) => {
-    const fields = group.keys.map((key) => fieldHtml(fieldByKey.get(key), config)).join("");
+    const fields = group.keys.map((key) => fieldByKey.get(key)).filter((field) => !field.inline)
+      .map((field) => fieldHtml(field, config)).join("");
     const extra = group.id === "search" ? '<div class="group-extra" id="seenMemory"></div>'
       : group.id === "subscriptions" ? '<div class="group-extra test-push-box" id="testPushBox"></div>' : "";
     const body = group.aside
@@ -704,6 +717,11 @@ function updateActions() {
   }
   for (const row of $("configFields").querySelectorAll(".field[data-key]")) {
     row.classList.toggle("is-dirty", Object.hasOwn(changes, row.dataset.key));
+    const also = row.querySelector(".inline-switch");
+    if (also) {
+      const changed = Object.hasOwn(changes, row.dataset.also);
+      also.classList.toggle("is-dirty", changed);
+    }
   }
 }
 
@@ -1373,7 +1391,9 @@ function trialHtml(data) {
       '<li><span class="source-no" aria-hidden="true">' + pad2(index + 1) + '</span><span class="source-main"><span class="try-title">' +
       esc(row.title) + '</span><span class="source-meta">' + esc([row.source_label + (row.untranslated ? "（未汉化）" : ""),
         row.author, row.count_label, row.jm ? "JM" + row.jm : ""].filter(Boolean).join(" · ")) + "</span></span></li>").join("") + "</ol>";
-  } else if (!trial.message) {
+  }
+  if (trial.ok && trial.hidden_note) html += '<p class="source-note try-hidden">' + esc(trial.hidden_note) + "</p>";
+  if (!trial.card_image && !(trial.results && trial.results.length) && !trial.message) {
     html += '<p class="aside-empty">输入书名试一下，看看默认源能不能搜到、要多久。也可以选「全部漫画源」检查哪些源能用。</p>';
   }
   return html + '</div><p class="source-note">只做按书名的普通搜索，不影响「换一批」，也不记进近期检索。</p>';
@@ -1398,9 +1418,9 @@ async function runTrial() {
       body: JSON.stringify({ keyword, source: trial.source, card: trial.card }),
     });
     const data = result.data || {};
-    Object.assign(trial, { ok: true, message: result.message || "", results: data.results || [], card_image: data.card?.image || "" });
+    Object.assign(trial, { ok: true, message: result.message || "", results: data.results || [], card_image: data.card?.image || "", hidden_note: data.hidden_note || "" });
   } catch (error) {
-    Object.assign(trial, { ok: false, message: friendlyError(error), results: null, card_image: "" });
+    Object.assign(trial, { ok: false, message: friendlyError(error), results: null, card_image: "", hidden_note: "" });
   } finally {
     trial.busy = false;
     if (searchTab === "try") {
@@ -1423,7 +1443,7 @@ function searchLogHtml(data) {
     const meta = entry.error
       ? [entry.source]
       : [entry.source === "全局" ? "全部源" + (entry.sources?.length ? "（" + entry.sources.join("、") + "）" : "") : entry.source,
-        entry.count + " 条", entry.batch];
+        entry.count + " 条", entry.hidden ? "隐去 " + entry.hidden + " 条" + (entry.hidden_tags ? "（" + entry.hidden_tags + "）" : "") : "", entry.batch];
     return '<li><div class="loan-head">' + sessionTag(entry.session) + '<time class="loan-time">' + esc(clockText(entry.at)) +
       '</time></div><div class="push-title"><span class="tag search-kind">' + esc(kind) + "</span> " + esc(title) +
       '</div><div class="loan-meta">' + esc(meta.filter(Boolean).join(" · ")) + "</div>" +

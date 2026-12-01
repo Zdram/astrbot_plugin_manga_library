@@ -11,6 +11,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import urllib.parse
 import zipfile
 from collections.abc import Callable
@@ -355,6 +356,8 @@ def _coerce_dashboard_value(key: str, value: Any) -> Any:
     if field_type == "string":
         text = str(value or "")
         return text if key in _DASHBOARD_SECRET_KEYS else text.strip()
+    if field_type == "text":
+        return str(value or "").strip()
     return value
 
 
@@ -984,6 +987,8 @@ def _record_search(
         "range": range_label,
         "batch": batch,
         "count": len(results),
+        "hidden": len(meta.get("hidden") or []),
+        "hidden_tags": _hidden_names(meta.get("hidden") or [])[:200],
         "sources": sources[:6],
         "error": str(error or "")[:120],
     }
@@ -1072,7 +1077,11 @@ def _dashboard_try_search(payload: Any) -> tuple[bool, str, dict[str, Any]]:
                 "jm": str(row.get("jm") or ""),
             }
         )
-    data: dict[str, Any] = {"elapsed_ms": elapsed, "results": results}
+    data: dict[str, Any] = {
+        "elapsed_ms": elapsed,
+        "results": results,
+        "hidden_note": _hidden_note(list(_meta.get("hidden") or [])),
+    }
     if payload.get("card"):
         options = _card_options(None, payload.get("style"), payload.get("cover_mode"))
         covers: list[bytes | None] = [None] * len(flat)
@@ -1565,6 +1574,25 @@ _TAG_SIMPLE_TO_TRAD_VARIANTS: dict[int, list[int]] = {}
 for _t_ord, _simple_char in _TAG_TRAD_TO_SIMPLE.items():
     _TAG_SIMPLE_TO_TRAD_VARIANTS.setdefault(ord(_simple_char), []).append(_t_ord)
 
+# 补充的繁体与日文新字体对照，只用来比较标签（标签搜索、画师匹配、屏蔽标签）。
+# 上面的反查表在补充之前生成，源站回退搜索尝试的繁体写法不会因此变多。
+_TAG_FOLD_TRAD = (
+    "獵寢隸隷懲罰腦脳媽親兒婦藥薬醫護偵歷戰戦槍機嚴員屍腳襪絲褲裝東優雙貧產獻犧犠嘔糞穢髒臟臓歐韓職場業記錄視頻線現實際寫筆繪"
+    "單単連載編續続話舊熱經歲歳齡齢嬰們個時樹島園會議衆眾輩嬌誘蕩癡態漿腸鬚須齒歯臉膚黃紅銳鋼鐐銬繩縄縛擴拡張閱讓謀殺換寵擬獣"
+    "剣駆楽図発変黒巻様継読轉転靈霊姫悪気氣亜險険験櫻桜說譯訳補壞墮墜貓蟲魚種隱隠淚涙驚競賽聲傳檔緊內爺孫騎闘撃弾挿揺権焼猟稲"
+    "穏縦聴聽覇豊賛遅鉄銭関頼賴顔顏飲騒騷髪黙鶏雞徳恵圧囲圍沢浜濱広廣売殻殼渋澀錯誤賤兇狀況艷豔艶頂級極窺盜竊淩蠟燭擠噴喪殭綜藝"
+)
+_TAG_FOLD_SIMPLE = (
+    "猎寝隶隶惩罚脑脑妈亲儿妇药药医护侦历战战枪机严员尸脚袜丝裤装东优双贫产献牺牺呕粪秽脏脏脏欧韩职场业记录视频线现实际写笔绘"
+    "单单连载编续续话旧热经岁岁龄龄婴们个时树岛园会议众众辈娇诱荡痴态浆肠须须齿齿脸肤黄红锐钢镣铐绳绳缚扩扩张阅让谋杀换宠拟兽"
+    "剑驱乐图发变黑卷样继读转转灵灵姬恶气气亚险险验樱樱说译译补坏堕坠猫虫鱼种隐隐泪泪惊竞赛声传档紧内爷孙骑斗击弹插摇权烧猎稻"
+    "稳纵听听霸丰赞迟铁钱关赖赖颜颜饮骚骚发默鸡鸡德惠压围围泽滨滨广广卖壳壳涩涩错误贱凶状况艳艳艳顶级极窥盗窃凌蜡烛挤喷丧僵综艺"
+)
+_TAG_TRAD_TO_SIMPLE = {
+    **str.maketrans(_TAG_FOLD_TRAD, _TAG_FOLD_SIMPLE),
+    **_TAG_TRAD_TO_SIMPLE,
+}
+
 _KANA_SMALL_TO_LARGE = str.maketrans(
     {
         "ぁ": "あ",
@@ -1911,6 +1939,116 @@ def _is_excluded_jm_manga(genres: list[str]) -> bool:
     return any(any(token in g for token in _EXCLUDED_JM_GENRE_TOKENS) for g in genres)
 
 
+# ---------- 屏蔽标签 ----------
+# 每条规则之间用换行、逗号、顿号或分号隔开；同一条规则里用 / 写几种叫法，
+# 例如「NTR/寝取/netorare」，任意一种出现都算命中。
+# 书名搜索和热榜：屏蔽后不够数时最多再往后翻几页；补话数后发现被屏蔽时最多补几轮。
+_BLOCKED_EXTRA_PAGES = 2
+_BLOCKED_REFILL_SPARE = 3
+_BLOCKED_REFILL_ROUNDS = 3
+_BLOCK_RULE_SPLIT_RE = re.compile(r"[\r\n,，、;；]+")
+_BLOCK_ALIAS_SPLIT_RE = re.compile(r"[/／|｜]+")
+# E 站标签带 female:、male:、other: 这类分类前缀，比较时去掉。
+_TAG_NAMESPACE_RE = re.compile(r"^[a-z]{1,12}\s*:\s*")
+_blocked_rules_cache: tuple[str, list[tuple[str, tuple[str, ...]]]] = ("", [])
+
+
+def _fold_tag(value: Any) -> str:
+    """把标签折算成可比较的形式：全角转半角、大小写、繁体与日文新字体转简体、小假名转大假名。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).lower()
+    text = text.translate(_TAG_TRAD_TO_SIMPLE).translate(_KANA_SMALL_TO_LARGE)
+    return re.sub(r"[\s_]+", " ", text).strip()
+
+
+def _parse_blocked_tags(text: Any) -> list[tuple[str, tuple[str, ...]]]:
+    rules: list[tuple[str, tuple[str, ...]]] = []
+    known: set[tuple[str, ...]] = set()
+    for raw in _BLOCK_RULE_SPLIT_RE.split(str(text or "")):
+        raw = raw.strip()
+        aliases = tuple(
+            dict.fromkeys(
+                alias
+                for alias in (_fold_tag(part) for part in _BLOCK_ALIAS_SPLIT_RE.split(raw))
+                if alias
+            )
+        )
+        if aliases and aliases not in known:
+            known.add(aliases)
+            rules.append((raw, aliases))
+    return rules
+
+
+def _blocked_rules() -> list[tuple[str, tuple[str, ...]]]:
+    global _blocked_rules_cache
+    text = str(_cfg("blocked_tags", "") or "")
+    if text != _blocked_rules_cache[0]:
+        _blocked_rules_cache = (text, _parse_blocked_tags(text))
+    return _blocked_rules_cache[1]
+
+
+def _comparable_tags(genres: Any) -> set[str]:
+    keys: set[str] = set()
+    for genre in _normalize_genre(genres):
+        whole = _fold_tag(genre)
+        if not whole:
+            continue
+        bare = _TAG_NAMESPACE_RE.sub("", whole)
+        keys.update((whole, bare))
+        keys.update(
+            part.strip() for part in re.split(r"[/／、・·|]+", bare) if part.strip()
+        )
+    keys.discard("")
+    return keys
+
+
+def _blocked_tag_hit(genres: Any) -> str:
+    """作品命中屏蔽标签时返回那条规则，没命中返回空字符串。"""
+    rules = _blocked_rules()
+    if not rules:
+        return ""
+    keys = _comparable_tags(genres)
+    if not keys:
+        return ""
+    exact = _cfg_bool("blocked_tags_exact", True)
+    for raw, aliases in rules:
+        for alias in aliases:
+            if (alias in keys) if exact else any(alias in key for key in keys):
+                return raw
+    return ""
+
+
+def _is_blocked(row: Any) -> bool:
+    return isinstance(row, dict) and bool(_blocked_tag_hit(row.get("genre")))
+
+
+def _hidden_names(hidden: list[str]) -> str:
+    names = list(dict.fromkeys(hidden))
+    return "、".join(names[:5]) + ("等" if len(names) > 5 else "")
+
+
+def _hidden_note(hidden: list[str]) -> str:
+    if not hidden:
+        return ""
+    return f"另有 {len(hidden)} 部带屏蔽标签（{_hidden_names(hidden)}）的作品没有显示。"
+
+
+def _all_hidden_message(hidden: list[str]) -> str:
+    if not hidden:
+        return ""
+    return f"找到的 {len(hidden)} 部作品都带有屏蔽标签（{_hidden_names(hidden)}），已全部隐去。"
+
+
+def _drop_blocked(rows: list[dict], hidden: list[str]) -> list[dict]:
+    kept = []
+    for row in rows:
+        hit = _blocked_tag_hit(row.get("genre"))
+        if hit:
+            hidden.append(hit)
+        else:
+            kept.append(row)
+    return kept
+
+
 def _normalize_range(value: str) -> str:
     v = (value or "").strip()
     for key, aliases in _RANGE_ALIASES.items():
@@ -1943,41 +2081,51 @@ def _fetch_source_manga(
     page = 1
     collected: list[dict] = []
     while True:
-        input_data: dict[str, Any] = {
-            "source": str(source.get("id") or ""),
-            "type": typ,
-            "page": page,
-            "filters": filters or [],
-        }
-        if typ == "SEARCH":
-            q = query or ""
-            if _is_eh_label(_source_label(source)) and any(
-                0x4E00 <= ord(ch) <= 0x9FFF or 0x3400 <= ord(ch) <= 0x4DBF for ch in q
-            ):
-                # E站 用简中翻译库反查英文 tag：先把繁体/标点归一到简中再发给站点
-                q = _normalize_tag_query(q)
-            input_data["query"] = q
-        data = _gql(
-            """mutation FetchSourceManga($input: FetchSourceMangaInput!) {
+        mangas, has_next = _fetch_source_page(source, typ, page, query, filters)
+        collected.extend(mangas)
+        if page >= max_pages or not has_next or not mangas:
+            break
+        page += 1
+    return collected
+
+
+def _fetch_source_page(
+    source: dict,
+    typ: str,
+    page: int,
+    query: str | None = None,
+    filters: list | None = None,
+) -> tuple[list[dict], bool]:
+    """读取漫画源的一页结果，返回这一页的作品和是否还有下一页。"""
+    input_data: dict[str, Any] = {
+        "source": str(source.get("id") or ""),
+        "type": typ,
+        "page": page,
+        "filters": filters or [],
+    }
+    if typ == "SEARCH":
+        q = query or ""
+        if _is_eh_label(_source_label(source)) and any(
+            0x4E00 <= ord(ch) <= 0x9FFF or 0x3400 <= ord(ch) <= 0x4DBF for ch in q
+        ):
+            # E站 用简中翻译库反查英文 tag：先把繁体/标点归一到简中再发给站点
+            q = _normalize_tag_query(q)
+        input_data["query"] = q
+    data = _gql(
+        """mutation FetchSourceManga($input: FetchSourceMangaInput!) {
   fetchSourceManga(input: $input) {
     hasNextPage
     mangas { id title thumbnailUrl artist author genre description meta { key value } }
   }
 }""",
-            {"input": input_data},
-            timeout=max(40, _request_timeout()),
-        )
-        payload = (data.get("data") or {}).get("fetchSourceManga") or {}
-        mangas = payload.get("mangas") or []
-        if isinstance(mangas, dict):
-            mangas = mangas.get("nodes") or []
-        mangas = list(mangas)
-        collected.extend(mangas)
-        has_next = bool(payload.get("hasNextPage"))
-        if page >= max_pages or not has_next or not mangas:
-            break
-        page += 1
-    return collected
+        {"input": input_data},
+        timeout=max(40, _request_timeout()),
+    )
+    payload = (data.get("data") or {}).get("fetchSourceManga") or {}
+    mangas = payload.get("mangas") or []
+    if isinstance(mangas, dict):
+        mangas = mangas.get("nodes") or []
+    return list(mangas), bool(payload.get("hasNextPage"))
 
 
 def _cached_manga_and_chapters(manga_id: int) -> dict | None:
@@ -2521,9 +2669,12 @@ def _apply_search_chapter_counts(results: list[dict], budget: float | None = Non
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _apply_search_metadata(results: list[dict], chapter_counts: bool) -> None:
-    if chapter_counts:
-        _apply_search_chapter_counts(results)
+def _apply_search_metadata(
+    results: list[dict], chapter_counts: bool, *, deadline: float | None = None
+) -> None:
+    budget = None if deadline is None else deadline - time.monotonic()
+    if chapter_counts and (budget is None or budget > 0):
+        _apply_search_chapter_counts(results, budget)
     else:
         _apply_cached_search_metadata(results)
 
@@ -3043,8 +3194,34 @@ def _build_tag_pool_candidates(
     return [dedup[i] for i in order], sorted(learned)
 
 
+def _pick_search_pool_rows(
+    pool: dict, seen: set[str], limit: int, chapter_counts: bool
+) -> tuple[list[dict], list[str], int, bool]:
+    all_items = pool.get("all") or []
+    cursor = int(pool.get("cursor") or 0)
+    selected: list[dict] = []
+    hidden: list[str] = []
+    deadline = time.monotonic() + _SEARCH_COUNT_BUDGET
+    while cursor < len(all_items) and len(selected) < limit:
+        batch = []
+        missing = limit - len(selected)
+        while cursor < len(all_items) and len(batch) < missing:
+            row = all_items[cursor]
+            cursor += 1
+            if _result_identity(row) in seen:
+                continue
+            if hit := _blocked_tag_hit(row.get("genre")):
+                hidden.append(hit)
+                continue
+            batch.append(dict(row))
+        if batch:
+            _apply_search_metadata(batch, chapter_counts, deadline=deadline)
+            selected.extend(_drop_blocked(batch, hidden))
+    return selected, hidden, cursor, cursor >= len(all_items)
+
+
 def _take_tag_batch(
-    query: str, source_name: str, limit: int
+    query: str, source_name: str, limit: int, chapter_counts: bool = True
 ) -> tuple[list[dict], dict]:
     key = _tag_pool_key(source_name, query)
     with _search_state_lock:
@@ -3073,17 +3250,9 @@ def _take_tag_batch(
                 is_new = True
             else:
                 is_new = False
-    all_items = pool.get("all") or []
-    cursor = int(pool.get("cursor") or 0)
-    selected: list[dict] = []
-    i = cursor
-    while i < len(all_items) and len(selected) < limit:
-        item = all_items[i]
-        i += 1
-        if _result_identity(item) in seen:
-            continue
-        selected.append(dict(item))
-    exhausted = i >= len(all_items)
+    selected, hidden, i, exhausted = _pick_search_pool_rows(
+        pool, seen, limit, chapter_counts
+    )
     if not selected:
         with _search_state_lock:
             pools, seen = _load_tag_search_state()
@@ -3092,6 +3261,11 @@ def _take_tag_batch(
                 current["cursor"] = i
                 current["updated_at"] = time.time()
                 _save_tag_search_state(pools, seen)
+        if hidden:
+            raise RuntimeError(
+                f"标签「{query}」剩下的 {len(hidden)} 部候选都带有屏蔽标签"
+                f"（{_hidden_names(hidden)}），已全部隐去。"
+            )
         if exhausted:
             raise RuntimeError(
                 f"标签「{query}」的候选已翻完一轮，可换一个关键词或更换漫画源。"
@@ -3113,6 +3287,7 @@ def _take_tag_batch(
         "label": query,
         "is_new": is_new,
         "exhausted": exhausted,
+        "hidden": hidden,
     }
 
 
@@ -3219,7 +3394,7 @@ def _build_artist_pool_candidates(
 
 
 def _take_artist_batch(
-    query: str, source_name: str, limit: int
+    query: str, source_name: str, limit: int, chapter_counts: bool = True
 ) -> tuple[list[dict], dict]:
     query = _strip_artist_prefix(query) or query
     key = _artist_pool_key(source_name, query)
@@ -3255,18 +3430,9 @@ def _take_artist_batch(
                 is_new = True
             else:
                 is_new = False
-    all_items = pool.get("all") or []
-    cursor = int(pool.get("cursor") or 0)
-    seen = seen_by_pool.get(key, set())
-    selected: list[dict] = []
-    i = cursor
-    while i < len(all_items) and len(selected) < limit:
-        item = all_items[i]
-        i += 1
-        if _result_identity(item) in seen:
-            continue
-        selected.append(dict(item))
-    exhausted = i >= len(all_items)
+    selected, hidden, i, exhausted = _pick_search_pool_rows(
+        pool, seen_by_pool.get(key, set()), limit, chapter_counts
+    )
     if not selected:
         with _search_state_lock:
             pools, seen_by_pool = _load_artist_search_state()
@@ -3275,6 +3441,11 @@ def _take_artist_batch(
                 current["cursor"] = i
                 current["updated_at"] = time.time()
                 _save_artist_search_state(pools, seen_by_pool)
+        if hidden:
+            raise RuntimeError(
+                f"画师「{_normalize_artist_query(query)}」剩下的 {len(hidden)} 部作品都带有屏蔽标签"
+                f"（{_hidden_names(hidden)}），已全部隐去。"
+            )
         if exhausted:
             raise RuntimeError(
                 f"画师「{_normalize_artist_query(query)}」的汉化作品已翻完一轮，"
@@ -3300,6 +3471,7 @@ def _take_artist_batch(
         "label": query,
         "is_new": is_new,
         "exhausted": exhausted,
+        "hidden": hidden,
     }
 
 
@@ -3361,21 +3533,18 @@ def _search_worker(
         "is_new": False,
         "exhausted": False,
     }
-    if search_type == "tag" and not is_trending:
-        selected, tag_meta = _take_tag_batch(query, source_name, limit)
-        flat = [dict(r) for r in selected]
-        if not flat:
-            raise RuntimeError("没有找到匹配的漫画。")
-        _apply_search_metadata(flat, chapter_counts)
-        meta.update(tag_meta)
-        return flat, _group_tag_results(flat, bool(source_name == "全局")), meta
-    if search_type == "artist" and not is_trending:
-        selected, artist_meta = _take_artist_batch(query, source_name, limit)
-        flat = [dict(r) for r in selected]
-        if not flat:
-            raise RuntimeError("没有找到匹配的漫画。")
-        _apply_search_metadata(flat, chapter_counts)
-        meta.update(artist_meta)
+    # 直接点名的 JM 号照常显示；其余搜索和热榜按屏蔽标签过滤。
+    hidden: list[str] = []
+    check_blocked = not jm
+
+    if search_type == "tag" and not is_trending and (hit := _blocked_tag_hit([query])):
+        raise RuntimeError(
+            f"「{query}」在屏蔽标签（{hit}）里。要搜这个标签，请先在管理面板「检索」页把它从屏蔽标签中移除。"
+        )
+    if search_type in ("tag", "artist") and not is_trending:
+        take = _take_tag_batch if search_type == "tag" else _take_artist_batch
+        flat, pool_meta = take(query, source_name, limit, chapter_counts)
+        meta.update(pool_meta)
         return flat, _group_tag_results(flat, bool(source_name == "全局")), meta
     groups: list[dict] = []
     flat: list[dict] = []
@@ -3392,15 +3561,22 @@ def _search_worker(
         sources = [source]
         per_source = limit
 
-    def fetch_candidates(source: dict) -> tuple[str, list[dict]]:
+    per_source = min(per_source, limit)
+
+    def fetch_candidates(
+        source: dict,
+    ) -> tuple[str, list[dict], Callable[[int], None] | None]:
         label = _source_label(source)
+        paged: tuple[str, str | None, list | None] | None = None
+        has_next = False
         try:
             if is_trending:
-                results = _fetch_source_manga(
-                    source,
+                paged = (
                     "POPULAR",
-                    filters=_trending_filters(str(source.get("id")), range_key),
+                    None,
+                    _trending_filters(str(source.get("id")), range_key),
                 )
+                results, has_next = _fetch_source_page(source, "POPULAR", 1, None, paged[2])
             elif isinstance(jm, list):
                 results = []
                 for number in jm:
@@ -3411,32 +3587,86 @@ def _search_worker(
                         continue
                     if matches and (matches[0].get("title") or "").strip():
                         results.append({**matches[0], "jm": number})
+            elif jm:
+                results = _fetch_source_manga(source, "SEARCH", query=jm)
             else:
-                results = _fetch_source_manga(source, "SEARCH", query=jm or query)
+                paged = ("SEARCH", query, None)
+                results, has_next = _fetch_source_page(source, "SEARCH", 1, query)
         except Exception as exc:
             if not global_mode:
                 raise
             logger.warning(
                 "Suwayomi global search for source %s failed: %s", source.get("id"), exc
             )
-            return label, []
+            return label, [], None
 
-        candidates = []
-        for result in results:
-            genres = _normalize_genre(result.get("genre"))
-            if label == "禁漫天堂" and _is_excluded_jm_manga(genres):
-                continue
-            candidates.append(
-                {
-                    **result,
-                    "source_id": str(source.get("id") or ""),
-                    "source_label": label,
-                    "cn": bool(result.get("cn") or _is_chinese_manga(genres)),
-                }
-            )
+        candidates: list[dict] = []
+        known: set[str] = set()
+        blocked_here = 0
+
+        def add(rows: list[dict]) -> None:
+            nonlocal blocked_here
+            for result in rows:
+                identity = str(result.get("id") or "")
+                if identity and identity in known:
+                    continue
+                known.add(identity)
+                genres = _normalize_genre(result.get("genre"))
+                if label == "禁漫天堂" and _is_excluded_jm_manga(genres):
+                    continue
+                if check_blocked and (hit := _blocked_tag_hit(genres)):
+                    hidden.append(hit)
+                    blocked_here += 1
+                    continue
+                candidates.append(
+                    {
+                        **result,
+                        "source_id": str(source.get("id") or ""),
+                        "source_label": label,
+                        "cn": bool(result.get("cn") or _is_chinese_manga(genres)),
+                    }
+                )
+
+        page = 1
+
+        def load_more(target: int) -> None:
+            nonlocal page, has_next
+            start = len(candidates)
+            while (
+                paged
+                and has_next
+                and len(candidates) < target
+                and page <= _BLOCKED_EXTRA_PAGES
+            ):
+                page += 1
+                try:
+                    rows, has_next = _fetch_source_page(
+                        source, paged[0], page, paged[1], paged[2]
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Suwayomi refill page %s for source %s failed: %s",
+                        page,
+                        source.get("id"),
+                        exc,
+                    )
+                    has_next = False
+                    break
+                if not rows:
+                    has_next = False
+                    break
+                add(rows)
+            if label == "禁漫天堂":
+                candidates[start:] = sorted(
+                    candidates[start:], key=lambda result: not result["cn"]
+                )
+
+        add(results)
+        if blocked_here and len(candidates) < per_source:
+            load_more(per_source + _BLOCKED_REFILL_SPARE)
         if label == "禁漫天堂":
             candidates.sort(key=lambda result: not result["cn"])
-        return label, candidates[:per_source]
+        return label, candidates, load_more if paged and has_next else None
 
     if global_mode and len(sources) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
@@ -3447,15 +3677,50 @@ def _search_worker(
     # Give each source a slot before taking a second result from any source.
     selected_by_source: list[list[dict]] = [[] for _ in by_source]
     remaining = limit
-    for position in range(min(per_source, limit)):
-        for (_, candidates), selected in zip(by_source, selected_by_source):
+    for position in range(per_source):
+        for (_, candidates, _), selected in zip(by_source, selected_by_source):
             if remaining and position < len(candidates):
                 selected.append(candidates[position])
                 remaining -= 1
         if not remaining:
             break
 
-    for (label, _), selected in zip(by_source, selected_by_source):
+    picked = [row for selected in selected_by_source for row in selected]
+    if not picked and not hidden:
+        raise RuntimeError("没有找到匹配的漫画。")
+    metadata_deadline = time.monotonic() + _SEARCH_COUNT_BUDGET
+    _apply_search_metadata(picked, chapter_counts, deadline=metadata_deadline)
+    if check_blocked:
+        requested = [len(selected) for selected in selected_by_source]
+        used = list(requested)
+        selected_by_source = [_drop_blocked(rows, hidden) for rows in selected_by_source]
+        if not global_mode and len(selected_by_source[0]) < requested[0]:
+            requested[0] = limit
+        for _ in range(_BLOCKED_REFILL_ROUNDS):
+            extras = []
+            for index, (_, candidates, load_more) in enumerate(by_source):
+                missing = requested[index] - len(selected_by_source[index])
+                if not missing:
+                    continue
+                start = used[index]
+                end = start + missing
+                if load_more is not None and end > len(candidates):
+                    load_more(end)
+                replacement = candidates[start:end]
+                used[index] += len(replacement)
+                if replacement:
+                    extras.append((index, replacement))
+            if not extras:
+                break
+            _apply_search_metadata(
+                [row for _, replacement in extras for row in replacement],
+                chapter_counts,
+                deadline=metadata_deadline,
+            )
+            for index, replacement in extras:
+                selected_by_source[index].extend(_drop_blocked(replacement, hidden))
+
+    for (label, _, _), selected in zip(by_source, selected_by_source):
         if selected:
             flat.extend(selected)
             groups.append(
@@ -3465,9 +3730,9 @@ def _search_worker(
                     "source_note": "",
                 }
             )
+    meta["hidden"] = hidden
     if not flat:
-        raise RuntimeError("没有找到匹配的漫画。")
-    _apply_search_metadata(flat, chapter_counts)
+        raise RuntimeError(_all_hidden_message(hidden) or "没有找到匹配的漫画。")
     return flat, groups, meta
 
 
@@ -3511,6 +3776,8 @@ def _format_search_return(
                 head = f"已按画师“{label}”换一批，继续找到 {len(flat)} 条汉化作品并已连封面发给用户。\n候选：\n"
         else:
             head = f"已搜索“{label}”，找到 {len(flat)} 条并已连封面发给用户。\n候选：\n"
+    if note := _hidden_note(list(meta.get("hidden") or [])):
+        head = note + "\n" + head
     lines = []
     idx = 0
     for group in groups:
@@ -3989,8 +4256,17 @@ async def _check_tag_subscription(
             _result_identity(row): row for row in previous if isinstance(row, dict)
         }
         for row in new:
-            by_id.setdefault(_result_identity(row), row)
-        pending = [row for identity, row in by_id.items() if identity not in seen]
+            identity = _result_identity(row)
+            if identity not in by_id:
+                by_id[identity] = row
+            elif _normalize_genre(row.get("genre")):
+                by_id[identity] = {**by_id[identity], "genre": row["genre"]}
+        # 加入屏蔽标签后，已暂存但带屏蔽标签的作品也不再推送。
+        pending = [
+            row
+            for identity, row in by_id.items()
+            if identity not in seen and not _is_blocked(row)
+        ]
         if (pending or source_errors) and current not in await asyncio.to_thread(
             _get_session_tag_subs, session
         ):
@@ -5722,6 +5998,12 @@ class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
                 )
         if not rows:
             return "榜单条目都未能解析成可下载漫画，请稍后再试。"
+        hidden: list[str] = []
+        if _blocked_rules():
+            _apply_cached_search_metadata(rows)
+        rows = _drop_blocked(rows, hidden)
+        if not rows:
+            return _all_hidden_message(hidden)
         groups = [{"header": None, "results": rows, "source_note": ""}]
         subtitle = f"{label_map[list_type]}·{label_map[time]} Top{len(rows)}"
         try:
@@ -5731,6 +6013,8 @@ class SuwayomiEhtopTool(FunctionTool[AstrAgentContext]):
             return f"榜单读取成功但发送失败：{exc}"
         lines = [_format_search_line(i, r, "") for i, r in enumerate(rows, 1)]
         head = f"已读取表站{label_map[list_type]}·{label_map[time]} Top{len(rows)}（文字与封面已发）：\n"
+        if note := _hidden_note(hidden):
+            head = note + "\n" + head
         return (
             head
             + "\n".join(lines)
@@ -6696,7 +6980,9 @@ class SuwayomiSubscribeTool(FunctionTool[AstrAgentContext]):
                     details.append(
                         f"{kind_label}「{kw}」（{source_name}·{count} 部候选）"
                     )
-                    card_results.append((kw, count, candidates))
+                    card_results.append(
+                        (kw, count, [row for row in candidates if not _is_blocked(row)])
+                    )
                 if card_results and _result_cards_enabled():
                     await _send_tag_subscribe_merged_card(
                         session, card_results, source_name, kind=kind
@@ -7182,9 +7468,13 @@ class SuwayomiLibraryTool(FunctionTool[AstrAgentContext]):
                 if not nodes:
                     return "书架是空的，还没有收藏任何漫画。"
                 total = len(nodes)
+                hidden: list[str] = []
                 if random_pick:
-                    count = min(max(1, int(kwargs.get("count") or 1)), total)
-                    shown = random.sample(nodes, count)
+                    pool = _drop_blocked(nodes, hidden)
+                    if not pool:
+                        return _all_hidden_message(hidden)
+                    count = min(max(1, int(kwargs.get("count") or 1)), len(pool))
+                    shown = random.sample(pool, count)
                     heading = "随机抽取"
                     summary = f"从书架 {total} 部漫画里随机抽了 {count} 部"
                 else:
@@ -7199,6 +7489,8 @@ class SuwayomiLibraryTool(FunctionTool[AstrAgentContext]):
                     for index, manga in enumerate(shown, 1)
                 )
                 lines.append("想看哪部，回复「看第 N 部」或「下载第 N 部」。")
+                if note := _hidden_note(hidden):
+                    lines.append(note)
                 if not random_pick and total > len(shown):
                     lines.append("想换换口味，也可以说「从书架里随机抽几部」。")
                 listing = "\n".join(lines)
