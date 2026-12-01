@@ -106,6 +106,26 @@
       <button id="resetConfirm" class="btn danger" type="button">恢复默认</button>
     </div>
   </dialog>
+  <dialog id="seenClearDialog" class="confirm-dialog" aria-labelledby="seenClearTitle" aria-describedby="seenClearHelp">
+    <p class="kicker">— 检索</p>
+    <h2 id="seenClearTitle">清空查重记录？</h2>
+    <p id="seenClearHelp" class="hint">标签和画师搜索记住的已展示作品会全部清掉，下次「换一批」从头开始，可能再次出现看过的作品。订阅的已读记录不受影响。</p>
+    <p id="seenClearError" class="notice error" role="alert"></p>
+    <div class="dialog-actions">
+      <button id="seenClearCancel" class="btn" type="button" autofocus>取消</button>
+      <button id="seenClearConfirm" class="btn danger" type="button">清空记录</button>
+    </div>
+  </dialog>
+  <dialog id="cacheClearDialog" class="confirm-dialog" aria-labelledby="cacheClearTitle" aria-describedby="cacheClearHelp">
+    <p class="kicker">— 馆务</p>
+    <h2 id="cacheClearTitle">清理缓存？</h2>
+    <p id="cacheClearHelp" class="hint"></p>
+    <p id="cacheClearError" class="notice error" role="alert"></p>
+    <div class="dialog-actions">
+      <button id="cacheClearCancel" class="btn" type="button" autofocus>取消</button>
+      <button id="cacheClearConfirm" class="btn danger" type="button">清理</button>
+    </div>
+  </dialog>
   <dialog id="previewLightbox" class="lightbox" aria-label="卡片样张原尺寸">
     <img id="previewLightboxImg" alt="卡片样张原尺寸" />
     <p class="hint">点击任意处关闭</p>

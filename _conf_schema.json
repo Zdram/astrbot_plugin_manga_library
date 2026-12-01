@@ -85,9 +85,21 @@
   },
   "subscription_push_enabled": {
     "description": "订阅更新自动推送",
-    "hint": "关闭后后台不发送通知，待推送的更新保留到重新开启，或通过 suwayomi_subscribe 的 check 手动检查。",
+    "hint": "关闭后保留待推送的更新。点击面板「立即检查」或在聊天里说「马上检查更新」，仍可手动检查并发送。",
     "type": "bool",
     "default": true
+  },
+  "subscription_quiet_hours": {
+    "description": "免打扰时段",
+    "hint": "格式如 23:00-08:00，按 AstrBot 所在机器的时间。后台会继续检查，暂存标签和画师订阅发现的新作，时段结束后自动补发。手动检查不受影响，留空表示不启用。",
+    "type": "string",
+    "default": ""
+  },
+  "subscription_merge_push": {
+    "description": "合并推送",
+    "hint": "开启后，一轮检查中同一会话有多部作品更新时合并成一条消息。标签和画师订阅仍单独推送。默认关闭。",
+    "type": "bool",
+    "default": false
   },
   "result_cards_enabled": {
     "description": "使用漫画卡片",

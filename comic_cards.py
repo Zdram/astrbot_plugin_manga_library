@@ -129,7 +129,7 @@ def _label(draw, xy, value, size, color=INK, role="regular", anchor="lt"):
         x += active.getlength(text)
 
 
-def _wrap(value, width, size, role="bold", limit=2) -> list[str]:
+def _wrap(value, width, size, role="bold", limit=2, prefer_spaces=True) -> list[str]:
     face = _font(size, role)
     remaining = " ".join(str(value or "").split())
     result = []
@@ -146,7 +146,7 @@ def _wrap(value, width, size, role="bold", limit=2) -> list[str]:
             and _width(remaining[: end + 1] + suffix, face) <= width
         ):
             end += 1
-        if not suffix and " " in remaining[:end]:
+        if prefer_spaces and not suffix and " " in remaining[:end]:
             space = remaining.rfind(" ", 0, end)
             if space >= end // 2:
                 end = space
@@ -355,9 +355,12 @@ def _classic_chapter_cards(
     colors = _palette(background, number_color)
     images = []
     remaining = page_count - pages[-1][0] if pages else 0
+    # 有简介时在封面下方留一块简介区（最多 3 行），没有简介时版式不变。
+    synopsis_lines = _wrap_synopsis(work.get("synopsis"), RIGHT - LEFT - 28, 33, 3)
+    synopsis_extra = 30 + 46 * len(synopsis_lines) if synopsis_lines else 0
     for page, entries in pages:
         first = page == 1
-        top, row_height = (528 if first else 190), 103
+        top, row_height = (528 + synopsis_extra if first else 190), 103
         bottom = top + row_height * len(entries)
         image, draw = _canvas(bottom + 96, colors)
         _label(draw, (LEFT, 44), "章节目录", 37, colors.accent, "bold")
@@ -382,6 +385,14 @@ def _classic_chapter_cards(
             _meta(draw, 279, meta_y, work, colors.muted, 38)
             if work.get("tags"):
                 _tags(draw, 279, meta_y + 58, work["tags"], colors, max_visible=6)
+            if synopsis_lines:
+                synopsis_y = 449
+                draw.rectangle(
+                    (LEFT, synopsis_y + 6, LEFT + 4, synopsis_y + 46 * len(synopsis_lines) - 8),
+                    fill=colors.rule,
+                )
+                for index, line in enumerate(synopsis_lines):
+                    _label(draw, (LEFT + 26, synopsis_y + index * 46), line, 33, colors.muted)
             _line(draw, top - 77, color=colors.ink, weight=3)
         _label(draw, (64, top - 57), "编号", 36, colors.muted)
         _label(draw, (178, top - 57), "章节 / 版本", 36, colors.muted)
@@ -685,14 +696,21 @@ _COVER_TONES = contextvars.ContextVar("comic_card_cover_tones", default=(INK, PA
 _NO_LINE_START = set("，。、；：！？）》」』”’…·.,;:!?)")
 
 
-def _wrap_k(value, width, size, role="bold", limit=2) -> list[str]:
+def _wrap_k(value, width, size, role="bold", limit=2, prefer_spaces=True) -> list[str]:
     """折行并避头：标点不放在行首，挪回上一行末尾。"""
-    lines = _wrap(value, width, size, role, limit)
+    lines = _wrap(value, width, size, role, limit, prefer_spaces)
     for i in range(1, len(lines)):
         while lines[i] and lines[i][0] in _NO_LINE_START and not lines[i - 1].endswith("…"):
             lines[i - 1] += lines[i][0]
             lines[i] = lines[i][1:]
     return [line for line in lines if line]
+
+
+def _wrap_synopsis(value, width, size, limit) -> list[str]:
+    """简介折行：以中日文为主时按字折行（不因为偶尔的空格提前断行），并做避头。"""
+    text = str(value or "")
+    cjk = sum(1 for ch in text if "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
+    return _wrap_k(text, width, size, "regular", limit, prefer_spaces=cjk * 3 < len(text))
 
 
 def _hex_mix(a: str, b: str, t: float) -> str:
@@ -1011,7 +1029,7 @@ def _sc_hero(image, draw, theme, item, kicker, heading, right, cover_mode, y_top
             break
         px = _sc_pill(draw, px, ty + 10, chip, 24, fill="#00000066", color=SC_TEXT)
     ty += 60
-    for line in _wrap_k(item.get("synopsis"), avail, 26, "regular", 2):
+    for line in _wrap_synopsis(item.get("synopsis"), avail, 26, 2):
         _label(draw, (tx, ty + 6), line, 26, SC_MUTED)
         ty += 38
     return max(112 + ch, ty) + 36

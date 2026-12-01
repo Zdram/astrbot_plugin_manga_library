@@ -91,10 +91,15 @@ const FIELDS = [
   { key: "read_batch_pages", label: "在线阅读默认每批发送页数", type: "number", min: 1, max: 20, suffix: " 页", hint: "默认 12 页。QQ 私聊和群聊都将整批图片合并为一条转发消息。" },
   { key: "suwayomi_auth_mode", label: "认证方式", type: "select", options: ["none", "basic", "jwt"], hint: "none 不认证；basic 用 Basic；jwt 用 Token 登录。" },
   { key: "suwayomi_auth_username", label: "认证用户名", type: "text", hint: "Basic 与 JWT 自动登录使用。" },
-  { key: "suwayomi_auth_password", label: "认证密码", type: "password", secret: true, setFlag: "suwayomi_auth_password_set", hint: "已保存时留空保持不变。" },
-  { key: "suwayomi_auth_token", label: "JWT Token", type: "password", secret: true, setFlag: "suwayomi_auth_token_set", hint: "已保存时留空保持不变。" },
+  { key: "suwayomi_auth_password", label: "认证密码", type: "password", secret: true, setFlag: "suwayomi_auth_password_set", hint: "连接信息相同时，留空可继续使用已保存的密码。" },
+  { key: "suwayomi_auth_token", label: "JWT Token", type: "password", secret: true, setFlag: "suwayomi_auth_token_set", hint: "连接信息相同时，留空可继续使用已保存的 Token。" },
   { key: "subscription_check_interval", label: "订阅检查间隔", type: "number", min: 1, suffix: " 分钟", hint: "后台检查新章节的间隔。" },
-  { key: "subscription_push_enabled", label: "订阅更新自动推送", type: "switch", hint: "关闭后仍可手动 check 检查。" },
+  { key: "subscription_push_enabled", label: "订阅更新自动推送", type: "switch", hint: "关闭后仍可点击「立即检查」手动推送更新。" },
+  { key: "subscription_quiet_hours", label: "免打扰时段", type: "text", placeholder: "例如 23:00-08:00",
+    pattern: "\\s*|\\s*(?:(?:[01]?\\d|2[0-3]):[0-5]\\d|24:00)\\s*(-|~|～|至|到)\\s*(?:(?:[01]?\\d|2[0-3]):[0-5]\\d|24:00)\\s*",
+    title: "格式如 23:00-08:00，留空表示不启用",
+    hint: "免打扰期间继续检查，并暂存标签和画师订阅发现的新作，结束后自动补发。手动检查不受影响。按 AstrBot 所在机器的时间，留空不启用。" },
+  { key: "subscription_merge_push", label: "合并推送", type: "switch", hint: "同一会话一轮里有多部作品更新时，合成一条消息发送。标签和画师订阅仍单独推送。" },
   { key: "result_cards_enabled", label: "使用漫画卡片", type: "switch", hint: "在本机绘制搜索结果、章节目录、书架和订阅卡片。" },
   { key: "batch_merge_default", label: "多章节默认合并下载", type: "switch", hint: "默认将多章节合并成一个 PDF。" },
   { key: "card_style", label: "卡片样式", type: "select", options: ["古典", "橱窗"], hint: "古典：纸张风格；橱窗：深色底，封面放大做主角，适合封面颜色鲜艳的漫画。" },
@@ -132,8 +137,10 @@ async function call(path, options = {}) {
           typeof payload === "string"
             ? JSON.parse(payload)
             : normalizeBridgePayload(payload, method);
-        if (!data || data.ok === false) {
-          throw new Error((data && data.message) || "请求失败");
+        // AstrBot 的页面桥只把后端的 data 交给页面，外层的 ok 和 message 会丢；
+        // 后端因此把 message、failed 也放进 data 里。
+        if (!data || data.ok === false || data.data?.failed === true) {
+          throw new Error((data && (data.data?.message || data.message)) || "请求失败");
         }
         return data;
       } catch (err) {
@@ -156,11 +163,11 @@ async function call(path, options = {}) {
 }
 
 const CONFIG_GROUPS = [
-  { id: "connection", spine: "馆务", vol: "卷一", label: "连接与认证", desc: "Suwayomi 服务地址、认证方式与请求超时。", keys: [
+  { id: "connection", spine: "馆务", vol: "卷一", aside: true, label: "连接与认证", desc: "Suwayomi 服务地址、认证方式与请求超时。", keys: [
     "suwayomi_url", "suwayomi_auth_mode", "request_timeout", "suwayomi_auth_username",
     "suwayomi_auth_password", "suwayomi_auth_token",
   ] },
-  { id: "search", spine: "检索", vol: "卷二", label: "漫画搜索", desc: "默认从哪个源找书，一次列出多少本。", keys: [
+  { id: "search", spine: "检索", vol: "卷二", aside: true, label: "漫画搜索", desc: "默认从哪个源找书，一次列出多少本。", keys: [
     "default_source", "search_limit", "global_search_per_source", "seen_ids_max",
   ] },
   { id: "reading", spine: "借阅", vol: "卷三", aside: true, label: "阅读与下载", desc: "控制下载输出，以及在线阅读时每批发送多少页。", keys: [
@@ -168,7 +175,7 @@ const CONFIG_GROUPS = [
     "image_threshold", "batch_merge_default",
   ] },
   { id: "subscriptions", spine: "通告", vol: "卷四", aside: true, label: "订阅推送", desc: "多久查一次新章节，查到后是否自动推送。", keys: [
-    "subscription_check_interval", "subscription_push_enabled",
+    "subscription_check_interval", "subscription_push_enabled", "subscription_quiet_hours", "subscription_merge_push",
   ] },
   { id: "cards", spine: "书卡", vol: "卷五", aside: true, label: "卡片展示", desc: "聊天里发送的漫画卡片。", keys: [
     "result_cards_enabled", "card_style", "card_cover_mode", "card_hide_cover_in_group",
@@ -269,6 +276,15 @@ function snapshotSheet() {
     } else {
       copy.setAttribute("value", node.value);
     }
+  });
+  // 滚动框克隆后会回到顶部；用位移把快照停在原来的滚动位置，翻页时不跳动。
+  const scrollers = sheet.querySelectorAll(".search-panel, .subs-body");
+  const scrollCopies = clone.querySelectorAll(".search-panel, .subs-body");
+  scrollers.forEach((node, i) => {
+    const copy = scrollCopies[i];
+    if (!copy || !node.scrollTop) return;
+    copy.classList.add("frozen-scroll");
+    copy.style.setProperty("--scroll-y", node.scrollTop + "px");
   });
   for (const node of clone.querySelectorAll("[id]")) node.removeAttribute("id");
   for (const node of clone.querySelectorAll("[role], [aria-live]")) {
@@ -561,12 +577,14 @@ function fieldHtml(field, config) {
   } else {
     const min = field.min == null ? "" : ' min="' + field.min + '"';
     const max = field.max == null ? "" : ' max="' + field.max + '"';
-    const placeholder = field.secret ? ' placeholder="' + (config[field.setFlag] ? "输入新值以替换" : "未设置") + '"' : "";
+    const placeholder = field.secret ? ' placeholder="' + (config[field.setFlag] ? "输入新值以替换" : "未设置") + '"'
+      : field.placeholder ? ' placeholder="' + esc(field.placeholder) + '"' : "";
+    const pattern = field.pattern ? ' pattern="' + esc(field.pattern) + '" title="' + esc(field.title || "") + '"' : "";
     const autocomplete = field.secret ? ' autocomplete="new-password"' : "";
     const required = field.type === "number" ? ' required' : "";
     control = '<input class="control" type="' + field.type + '" ' + common +
       ' value="' + (field.secret ? "" : esc(value)) + '"' +
-      min + max + placeholder + autocomplete + required + '>';
+      min + max + placeholder + pattern + autocomplete + required + '>';
     const unit = unitText(field);
     if (unit) control += '<span class="unit">' + esc(unit) + '</span>';
     if (field.type === "color") control += '<span class="unit" data-color-value>' + esc(value) + '</span>';
@@ -583,10 +601,12 @@ function measurePages() {
   if (!sections.length) return;
   const states = sections.map((section) => section.hidden);
   let tallest = 0;
+  body.classList.add("is-measuring");
   for (const section of sections) {
     for (const other of sections) other.hidden = other !== section;
     tallest = Math.max(tallest, section.offsetHeight);
   }
+  body.classList.remove("is-measuring");
   sections.forEach((section, i) => { section.hidden = states[i]; });
   const style = getComputedStyle(body);
   const min = tallest + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
@@ -612,9 +632,11 @@ function renderConfig(config, overrides) {
   lastOverrides = overrides;
   $("configFields").innerHTML = CONFIG_GROUPS.map((group) => {
     const fields = group.keys.map((key) => fieldHtml(fieldByKey.get(key), config)).join("");
+    const extra = group.id === "search" ? '<div class="group-extra" id="seenMemory"></div>'
+      : group.id === "subscriptions" ? '<div class="group-extra test-push-box" id="testPushBox"></div>' : "";
     const body = group.aside
-      ? '<div class="group-split"><div class="group-fields">' + fields +
-        '</div><aside class="group-aside" id="aside_' + group.id + '" aria-label="' + esc(group.label) + '附页"></aside></div>'
+      ? '<div class="group-split"><div class="group-fields">' + fields + extra +
+        '</div><aside class="group-aside' + (["connection", "search", "subscriptions", "reading"].includes(group.id) ? " tabbed-aside" : "") + '" id="aside_' + group.id + '" aria-label="' + esc(group.label) + '附页"></aside></div>'
       : fields;
     return '<section id="group_' + group.id + '" data-group="' + group.id + '"' + (group.aside ? ' class="has-aside"' : '') +
       ' role="tabpanel" aria-labelledby="tab_' + group.id + '"><p class="sheet-lede">' + esc(group.desc) + '</p>' +
@@ -709,6 +731,12 @@ async function loadStatus({ reloadForm = false, refreshPreview = false } = {}) {
   updateActions();
   try {
     const { data = {} } = await call("/status");
+    const connectionChanged = lastStatus.suwayomi_url &&
+      (lastStatus.suwayomi_url !== data.suwayomi_url || lastStatus.connection_revision !== data.connection_revision);
+    if (connectionChanged) {
+      serverInfo.sequence++;
+      Object.assign(serverInfo, { data: null, error: "", busy: false });
+    }
     lastStatus = data;
     if (refreshPreview) previewKey = "";
     renderConnection(data);
@@ -720,6 +748,9 @@ async function loadStatus({ reloadForm = false, refreshPreview = false } = {}) {
       if (source) source.innerHTML = sourceOptions(source.value);
       renderAsides();
       if (refreshPreview && activeGroup === "cards") schedulePreview(0);
+    }
+    if (connectionChanged && connTab === "server" && !$("group_connection")?.closest("[hidden]")) {
+      loadServerInfo(false);
     }
     return true;
   } catch (error) {
@@ -957,8 +988,13 @@ async function requestPreview(aside, payload, key, seq) {
     previewCaption = data.caption || (previewImage ? "已生成样张。" : "没有可用的预览记录。");
     const img = $("cardPreviewImg");
     if (img) {
-      if (previewImage) img.src = previewImage;
-      else img.removeAttribute("src");
+      if (previewImage) {
+        img.src = previewImage;
+        // data URL 要解码后才有尺寸，量页高要等图片真正显示出来。
+        img.decode().then(measurePages, measurePages);
+      } else {
+        img.removeAttribute("src");
+      }
       img.hidden = !previewImage;
     }
     const empty = aside.querySelector(".card-preview-empty");
@@ -997,6 +1033,497 @@ function syncPresetState() {
   }
 }
 
+/* 馆务：右页分栏（体检 / 服务器 / 连接记录 / 缓存） */
+const CONN_TABS = [["check", "连接体检"], ["server", "服务器"], ["log", "连接记录"], ["cache", "缓存"]];
+let connTab = "check";
+const connCheck = { busy: false, result: null, error: "", tested: null };
+const serverInfo = { busy: false, data: null, error: "", sequence: 0 };
+const cacheInfo = { busy: false, rows: null, error: "", message: "", ok: true };
+let cacheTarget = null;
+
+function tabsHtml(tabs, current, prefix, attr, label) {
+  return '<div class="seg panel-tabs" role="tablist" aria-label="' + label + '">' + tabs.map(([id, text, extra = ""]) =>
+    '<button type="button" role="tab" id="' + prefix + id + '" ' + attr + '="' + id + '" aria-controls="' + prefix + 'panel" aria-selected="' +
+    (id === current) + '" tabindex="' + (id === current ? "0" : "-1") + '">' + text + extra + "</button>").join("") + "</div>";
+}
+
+function renderConnAside(data = lastStatus) {
+  const aside = $("aside_connection");
+  if (!aside) return;
+  const fails = data.connection_log?.failed || 0;
+  const tabs = CONN_TABS.map(([id, text]) => [id, text, id === "log" && fails ? ' <span class="tab-count is-bad">' + fails + "</span>" : ""]);
+  const body = connTab === "server" ? serverHtml(data) : connTab === "log" ? connLogHtml(data) : connTab === "cache" ? cacheHtml(data) : connCheckHtml(data);
+  aside.innerHTML = tabsHtml(tabs, connTab, "connTab_", "data-conn-tab", "馆务附页") +
+    '<div class="search-panel" id="connTab_panel" role="tabpanel" aria-labelledby="connTab_' + connTab + '">' + body + "</div>";
+}
+
+function selectConnTab(id, focus = false) {
+  if (!CONN_TABS.some(([tab]) => tab === id)) return;
+  connTab = id;
+  renderConnAside();
+  if (focus) $("connTab_" + id)?.focus();
+  if (id === "server" && !serverInfo.data && !serverInfo.busy && !serverInfo.error) loadServerInfo(false);
+  if (id === "cache" && !cacheInfo.rows && !cacheInfo.busy && !cacheInfo.error) loadCacheStats();
+}
+
+function formConnection() {
+  const value = (key) => $("cfg_" + key)?.value ?? "";
+  return {
+    suwayomi_url: value("suwayomi_url").trim(),
+    suwayomi_auth_mode: value("suwayomi_auth_mode"),
+    suwayomi_auth_username: value("suwayomi_auth_username").trim(),
+    suwayomi_auth_password: value("suwayomi_auth_password"),
+    suwayomi_auth_token: value("suwayomi_auth_token").trim(),
+    request_timeout: Number(value("request_timeout")) || undefined,
+  };
+}
+
+function connectionEdited() {
+  const changes = changedSettings();
+  return ["suwayomi_url", "suwayomi_auth_mode", "suwayomi_auth_username", "suwayomi_auth_password", "suwayomi_auth_token", "request_timeout"]
+    .some((key) => Object.hasOwn(changes, key));
+}
+
+function connCheckHtml(data) {
+  if (backendIsStale(data, "connection_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const edited = connectionEdited();
+  let html = '<div class="check-actions"><button type="button" class="btn primary" id="connTestBtn"' + (connCheck.busy ? " disabled" : "") + ">" +
+    (connCheck.busy ? "测试中…" : "测试连接") + '</button><span class="check-scope">' +
+    (edited ? "将用左边<b>未保存</b>的设置测试。修改地址、认证方式或账号时，请重新填写凭据。" : "将用当前保存的设置测试") + "</span></div>";
+  if (connCheck.error) return html + '<p class="notice error">' + esc(connCheck.error) + "</p>";
+  const result = connCheck.result;
+  if (!result) {
+    return html + '<p class="aside-empty">依次检查：地址能否访问、认证能否通过、GraphQL 接口能否使用、能读到几个漫画源。改地址或密码时，可以先测通再保存。</p>';
+  }
+  const failed = result.steps.find((step) => step.ok === false);
+  const passed = result.passed ?? result.ok;
+  html += '<p class="check-summary ' + (passed ? "is-ok" : "is-bad") + '">' + (passed
+    ? (connCheck.tested ? "全部通过，这组未保存的设置可以放心保存。" : "全部通过，连接正常。")
+    : "「" + esc(failed?.label || "") + "」没有通过。") + "</p>";
+  html += '<ol class="check-steps">' + result.steps.map((step) => {
+    const state = step.ok === true ? "ok" : step.ok === false ? "bad" : "skip";
+    const mark = { ok: "✓", bad: "✕", skip: "—" }[state];
+    return '<li class="is-' + state + '"><span class="step-mark" aria-hidden="true">' + mark + '</span><span class="source-main"><span class="step-head"><b>' +
+      esc(step.label) + '</b><span class="sr-only">' + { ok: "通过", bad: "未通过", skip: "未执行" }[state] + "</span>" +
+      (step.ms != null ? '<span class="step-ms">' + step.ms + " ms</span>" : "") + '</span><span class="source-meta">' + esc(step.detail) + "</span>" +
+      (step.hint ? '<span class="step-hint">' + esc(step.hint) + "</span>" : "") + "</span></li>";
+  }).join("") + "</ol>";
+  return html;
+}
+
+async function runConnTest() {
+  connCheck.busy = true;
+  connCheck.error = "";
+  connCheck.tested = connectionEdited();
+  renderConnAside();
+  try {
+    const result = await call("/connection/test", { method: "POST", body: JSON.stringify(formConnection()) });
+    const data = result.data?.steps ? result.data : result.steps ? result : null;
+    if (!data) throw new Error("没有收到体检结果，请确认已在 AstrBot 里重载插件。");
+    connCheck.result = data;
+  } catch (error) {
+    connCheck.result = null;
+    connCheck.error = friendlyError(error);
+  } finally {
+    connCheck.busy = false;
+    if (connTab === "check") {
+      renderConnAside();
+      $("connTestBtn")?.focus();
+    }
+  }
+}
+
+function dateText(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+}
+
+function serverHtml(data) {
+  if (backendIsStale(data, "connection_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const head = '<div class="log-head"><span>' + (serverInfo.data?.checked_at ? "检查于 " + esc(clockText(serverInfo.data.checked_at)) : "Suwayomi 服务器") +
+    '</span><button type="button" class="btn quiet" id="serverRefresh"' + (serverInfo.busy ? " disabled" : "") + ">" +
+    (serverInfo.busy ? "检查中…" : "重新检查") + "</button></div>";
+  if (serverInfo.error) return head + '<p class="notice error">' + esc(serverInfo.error) + "</p>";
+  const info = serverInfo.data;
+  if (!info) return head + '<p class="aside-empty">正在读取服务器信息…</p>';
+  const errors = info.errors || {};
+  let html = head;
+  if (info.about) {
+    const a = info.about;
+    html += '<div class="server-card"><span class="server-name">' + esc(a.name) + '</span><span class="server-version">' + esc(a.version || "版本未知") +
+      "</span>" + (a.build_type ? '<span class="tag source-adapted">' + esc(a.build_type) + "</span>" : "") +
+      (a.build_time ? '<span class="source-meta">构建于 ' + esc(dateText(a.build_time)) + "</span>" : "") + "</div>";
+  } else {
+    html += '<p class="notice error">读不到版本信息：' + esc(errors.about || "未知原因") + "</p>";
+  }
+  html += '<p class="kicker aside-kicker aside-sub">— 服务器更新</p>';
+  if (errors.updates) {
+    html += '<p class="source-note">检查更新失败：' + esc(errors.updates) + "。Suwayomi 需要能访问 GitHub 才能检查。</p>";
+  } else if (!(info.updates || []).length) {
+    html += '<p class="source-note">没有读到更新信息。</p>';
+  } else {
+    html += '<ul class="plain-list">' + info.updates.map((u) => '<li><span>' + esc(u.channel) + ' 最新 <b>' + esc(u.tag) + "</b></span>" +
+      (u.newer ? '<span class="tag is-new">可更新</span>' : '<span class="source-meta">已是最新或不同通道</span>') +
+      (u.url && /^https:\/\//.test(u.url) ? '<a class="text-link" href="' + esc(u.url) + '" target="_blank" rel="noopener noreferrer">发布页</a>' : "") + "</li>").join("") + "</ul>";
+  }
+  html += '<p class="kicker aside-kicker aside-sub">— 漫画源扩展</p>';
+  if (errors.extensions) {
+    html += '<p class="source-note">读取扩展失败：' + esc(errors.extensions) + "</p>";
+  } else if (info.extensions) {
+    const ext = info.extensions;
+    html += '<p class="ext-summary">已安装 <b>' + ext.installed + "</b> 个扩展 · " + (ext.updates.length
+      ? '<b class="is-new-text">' + ext.updates.length + "</b> 个可更新" : "都是最新") +
+      (ext.obsolete.length ? ' · <b class="is-bad-text">' + ext.obsolete.length + "</b> 个已停更" : "") + "</p>";
+    if (ext.updates.length) html += '<p class="source-meta">可更新：' + esc(ext.updates.map((e) => e.name + (e.version ? "（现 " + e.version + "）" : "")).join("、")) + "</p>";
+    if (ext.obsolete.length) html += '<p class="source-meta">已停更：' + esc(ext.obsolete.join("、")) + "，源站可能已失效。</p>";
+    html += '<p class="source-note">「可更新」以 Suwayomi 上次刷新扩展仓库的结果为准，需要到 Suwayomi 里更新。</p>';
+  }
+  return html;
+}
+
+async function loadServerInfo(refresh) {
+  const sequence = ++serverInfo.sequence;
+  serverInfo.busy = true;
+  serverInfo.error = "";
+  if (connTab === "server") renderConnAside();
+  try {
+    const result = await call("/server/info", { method: "POST", body: JSON.stringify({ refresh }) });
+    if (sequence === serverInfo.sequence) serverInfo.data = result.data || null;
+  } catch (error) {
+    if (sequence === serverInfo.sequence) serverInfo.error = friendlyError(error);
+  } finally {
+    if (sequence === serverInfo.sequence) {
+      serverInfo.busy = false;
+      if (connTab === "server") renderConnAside();
+    }
+  }
+}
+
+function sparkline(samples) {
+  if (!samples.length) return "";
+  const w = 300, h = 64, pad = 4;
+  const okMs = samples.filter((s) => s.ok).map((s) => s.ms);
+  const top = Math.max(50, ...okMs);
+  const x = (i) => samples.length === 1 ? w / 2 : pad + (i * (w - pad * 2)) / (samples.length - 1);
+  const y = (ms) => h - pad - (Math.min(ms, top) / top) * (h - pad * 2);
+  const points = samples.map((s, i) => s.ok ? x(i).toFixed(1) + "," + y(s.ms).toFixed(1) : null).filter(Boolean).join(" ");
+  const bad = samples.map((s, i) => s.ok ? "" : '<line x1="' + x(i).toFixed(1) + '" x2="' + x(i).toFixed(1) + '" y1="' + pad + '" y2="' + (h - pad) +
+    '" class="spark-bad" vector-effect="non-scaling-stroke"/>').join("");
+  return '<svg class="sparkline" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none" role="img" aria-label="最近 ' + samples.length +
+    ' 次请求的延迟走势，最高 ' + top + ' 毫秒"><line x1="0" x2="' + w + '" y1="' + (h - pad) + '" y2="' + (h - pad) + '" class="spark-base"/>' +
+    (points ? '<polyline points="' + points + '" class="spark-line" vector-effect="non-scaling-stroke"/>' : "") + bad + "</svg>";
+}
+
+function connLogHtml(data) {
+  if (backendIsStale(data, "connection_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const log = data.connection_log || { samples: [], failures: [], total: 0, failed: 0 };
+  if (!log.total) return '<p class="aside-empty">插件这次启动后还没有向 Suwayomi 发过请求。</p>';
+  let html = '<dl class="check-grid"><div><dt>中位延迟</dt><dd>' + (log.median_ms ?? "—") + '<small>毫秒</small></dd></div><div><dt>最慢</dt><dd>' +
+    (log.max_ms ?? "—") + '<small>毫秒</small></dd></div><div><dt>失败</dt><dd' + (log.failed ? ' class="is-bad-text"' : "") + ">" + log.failed +
+    "<small>共 " + log.total + " 次</small></dd></div></dl>" + sparkline(log.samples) +
+    '<p class="source-note">最近 ' + log.total + " 次请求，从左到右由旧到新，红色竖线是失败。只保存在内存里，重载插件后清空。</p>";
+  html += '<p class="kicker aside-kicker aside-sub">— 最近失败</p>';
+  if (!log.failures.length) return html + '<p class="source-note">这段时间没有失败的请求。</p>';
+  return html + '<ol class="push-log">' + log.failures.map((f) => '<li><div class="loan-head"><span class="tag search-kind">' + esc(f.op || "请求") +
+    '</span><time class="loan-time">' + esc(clockText(f.at)) + '</time></div><div class="loan-meta search-error">' + esc(f.error) +
+    "</div></li>").join("") + "</ol>";
+}
+
+function sizeText(bytes) {
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes || 0, i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+  return (i ? value.toFixed(value >= 100 ? 0 : 1) : value) + " " + units[i];
+}
+
+function cacheHtml(data) {
+  if (backendIsStale(data, "connection_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const head = '<div class="log-head"><span>插件数据目录里的临时文件</span><button type="button" class="btn quiet" id="cacheRefresh"' +
+    (cacheInfo.busy ? " disabled" : "") + ">" + (cacheInfo.busy ? "统计中…" : "重新统计") + "</button></div>" +
+    (cacheInfo.message ? '<p class="notice ' + (cacheInfo.ok ? "ok" : "error") + '">' + esc(cacheInfo.message) + "</p>" : "");
+  if (cacheInfo.error) return head + '<p class="notice error">' + esc(cacheInfo.error) + "</p>";
+  if (!cacheInfo.rows) return head + '<p class="aside-empty">正在统计…</p>';
+  const total = cacheInfo.rows.reduce((n, row) => n + row.bytes, 0);
+  return head + '<ul class="cache-list">' + cacheInfo.rows.map((row) =>
+    '<li><span class="source-main"><span class="source-name">' + esc(row.label) + '</span><span class="source-meta">' + esc(row.note) +
+    (row.in_use ? " · 阅读或下载进行中，暂不可清理" :
+      row.kind !== "covers" && row.files > row.clearable_files ? " · " + (row.files - row.clearable_files) + " 个较新的文件会保留" : "") +
+    '</span></span><span class="source-count"><b>' + sizeText(row.bytes) + "</b>" + row.files + ' 个文件</span><button type="button" class="btn quiet cache-clear" data-cache-kind="' +
+    esc(row.kind) + '"' + (row.clearable_files ? "" : " disabled") + ">清理</button></li>").join("") + "</ul>" +
+    '<p class="source-note">合计 ' + sizeText(total) + "。临时文件只清理 30 分钟前的残留，样张封面可以单独清空。</p>";
+}
+
+async function loadCacheStats() {
+  cacheInfo.busy = true;
+  cacheInfo.error = "";
+  if (connTab === "cache") renderConnAside();
+  try {
+    const result = await call("/cache/stats", { method: "POST", body: "{}" });
+    cacheInfo.rows = result.data?.cache || [];
+  } catch (error) {
+    cacheInfo.error = friendlyError(error);
+  } finally {
+    cacheInfo.busy = false;
+    if (connTab === "cache") renderConnAside();
+  }
+}
+
+function openCacheClear(kind) {
+  const row = (cacheInfo.rows || []).find((item) => item.kind === kind);
+  if (!row) return;
+  cacheTarget = kind;
+  $("cacheClearTitle").textContent = "清理" + row.label + "？";
+  $("cacheClearHelp").textContent = kind === "covers"
+    ? "会删除面板卡片预览用的 " + row.files + " 个封面（" + sizeText(row.bytes) + "），包括你手动放进去的封面。之后预览会重新向 Suwayomi 取封面，取不到时显示占位封面。"
+    : "会删除 30 分钟前留下的 " + row.clearable_files + " 个文件（" + sizeText(row.clearable_bytes) + "）。较新的文件和正在使用的文件不受影响。";
+  $("cacheClearError").textContent = "";
+  $("cacheClearDialog").showModal();
+}
+
+async function clearCache() {
+  const confirm = $("cacheClearConfirm");
+  confirm.disabled = true;
+  try {
+    const result = await call("/cache/clear", { method: "POST", body: JSON.stringify({ kind: cacheTarget }) });
+    $("cacheClearDialog").close();
+    cacheInfo.rows = result.data?.cache || cacheInfo.rows;
+    cacheInfo.message = result.message || "已清理。";
+    cacheInfo.ok = true;
+    renderConnAside();
+  } catch (error) {
+    $("cacheClearError").textContent = friendlyError(error);
+  } finally {
+    confirm.disabled = false;
+  }
+}
+
+/* 检索：右页分栏（源目录 / 试搜 / 近期检索） */
+const SEARCH_TABS = [["sources", "源目录"], ["try", "试搜"], ["log", "近期检索"]];
+const SEARCH_KIND_NAMES = { title: "书名", tag: "标签", artist: "画师", author: "作者", jm: "禁漫号", trending: "热榜", auto: "自动" };
+let searchTab = "sources";
+const trial = { keyword: "", source: "", card: false, busy: false, message: "", ok: true, results: null, card_image: "", elapsed: null };
+let logClearArmed = 0;
+
+function renderSearchAside(data = lastStatus) {
+  const aside = $("aside_search");
+  if (!aside) return;
+  const logCount = Array.isArray(data.search_log) ? data.search_log.length : 0;
+  let html = '<div class="seg panel-tabs" role="tablist" aria-label="检索附页">' + SEARCH_TABS.map(([id, label]) =>
+    '<button type="button" role="tab" id="searchTab_' + id + '" data-search-tab="' + id + '" aria-controls="searchPanel" aria-selected="' +
+    (id === searchTab) + '" tabindex="' + (id === searchTab ? "0" : "-1") + '">' + label +
+    (id === "log" && logCount ? ' <span class="tab-count">' + logCount + "</span>" : "") + "</button>").join("") + "</div>";
+  html += '<div class="search-panel" id="searchPanel" role="tabpanel" aria-labelledby="searchTab_' + searchTab + '">' +
+    (searchTab === "try" ? trialHtml(data) : searchTab === "log" ? searchLogHtml(data) : sourcesHtml(data)) + "</div>";
+  aside.innerHTML = html;
+  syncSourceRows();
+  refreshSeenMemory(data);
+}
+
+function selectSearchTab(id, focus = false) {
+  if (!SEARCH_TABS.some(([tab]) => tab === id)) return;
+  searchTab = id;
+  logClearArmed = 0;
+  renderSearchAside();
+  if (focus) $("searchTab_" + id)?.focus();
+  if (id === "try" && !focus) $("tryKeyword")?.focus();
+}
+
+function sourcesHtml(data) {
+  const sources = Array.isArray(data.sources) ? data.sources : null;
+  if (!sources) {
+    return '<p class="aside-empty">' + (data.connected === false
+      ? "连不上 Suwayomi，暂时列不出漫画源。"
+      : "源列表暂不可用，点右上角刷新再试。") + "</p>";
+  }
+  if (!sources.length) return '<p class="aside-empty">Suwayomi 里还没有安装漫画源。装好扩展后点右上角刷新。</p>';
+  let html = '<ol class="source-list">' + sources.map((source, index) => {
+    const known = "adapted" in source;
+    const meta = [known ? source.features || "通用搜索 · 热门列表" : "", source.lang && source.lang !== "all" ? source.lang : ""];
+    return '<li><button type="button" class="source-row" data-source-id="' + esc(source.id) + '" title="源 ID ' + esc(source.id) +
+      '" aria-pressed="false"><span class="source-no" aria-hidden="true">' + pad2(index + 1) +
+      '</span><span class="source-main"><span class="source-name">' + esc(source.label) + '<span class="tag source-default">默认</span>' +
+      (source.adapted ? '<span class="tag source-adapted">专门适配</span>' : "") + '</span><span class="source-meta">' +
+      esc(meta.filter(Boolean).join(" · ")) + "</span></span>" +
+      (source.library == null ? "" : '<span class="source-count"><b>' + source.library + "</b> 册</span>") + "</button></li>";
+  }).join("") + "</ol>";
+  if (data.library_other) html += '<p class="source-note">另有 ' + data.library_other + " 册来自已经移除的漫画源。</p>";
+  return html + '<p class="source-note">点选一个源即可设为默认，保存配置后生效。</p>';
+}
+
+function trialHtml(data) {
+  if (backendIsStale(data, "search_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const sources = Array.isArray(data.sources) ? data.sources : [];
+  const current = sources.find((source) => source.id === $("cfg_default_source")?.value);
+  const options = [["", "默认源" + (current ? "（" + current.label + "）" : "")], ["全局", "全部漫画源"],
+    ...sources.map((source) => [source.id, source.label])];
+  let html = '<div class="try-form"><input class="control" id="tryKeyword" type="search" maxlength="60" autocomplete="off" placeholder="书名或关键词" aria-label="试搜关键词" value="' +
+    esc(trial.keyword) + '"><select class="control" id="trySource" aria-label="试搜的漫画源">' + options.map(([id, label]) =>
+    '<option value="' + esc(id) + '"' + (id === trial.source ? " selected" : "") + ">" + esc(label) + "</option>").join("") +
+    '</select><button type="button" class="btn primary" id="tryBtn"' + (trial.busy ? " disabled" : "") + ">" +
+    (trial.busy ? "搜索中…" : "试搜") + '</button></div><label class="try-card"><input type="checkbox" id="tryCard"' +
+    (trial.card ? " checked" : "") + "> 同时画成卡片样张（按当前保存的卡片设置）</label>";
+  html += '<div class="try-result" aria-live="polite">';
+  if (trial.message) html += '<p class="notice ' + (trial.ok ? "ok" : "error") + '">' + esc(trial.message) + "</p>";
+  if (trial.card_image) {
+    html += '<button type="button" class="try-card-open" id="tryCardOpen" aria-label="查看试搜样张原尺寸"><img src="' +
+      esc(trial.card_image) + '" alt="试搜结果卡片样张"></button>';
+  } else if (trial.results && trial.results.length) {
+    html += '<ol class="try-list">' + trial.results.map((row, index) =>
+      '<li><span class="source-no" aria-hidden="true">' + pad2(index + 1) + '</span><span class="source-main"><span class="try-title">' +
+      esc(row.title) + '</span><span class="source-meta">' + esc([row.source_label + (row.untranslated ? "（未汉化）" : ""),
+        row.author, row.count_label, row.jm ? "JM" + row.jm : ""].filter(Boolean).join(" · ")) + "</span></span></li>").join("") + "</ol>";
+  } else if (!trial.message) {
+    html += '<p class="aside-empty">输入书名试一下，看看默认源能不能搜到、要多久。也可以选「全部漫画源」检查哪些源能用。</p>';
+  }
+  return html + '</div><p class="source-note">只做按书名的普通搜索，不影响「换一批」，也不记进近期检索。</p>';
+}
+
+async function runTrial() {
+  const keyword = ($("tryKeyword")?.value || "").trim();
+  trial.keyword = keyword;
+  trial.source = $("trySource")?.value || "";
+  trial.card = !!$("tryCard")?.checked;
+  if (!keyword) {
+    Object.assign(trial, { message: "请输入要试搜的关键词。", ok: false, results: null, card_image: "" });
+    renderSearchAside();
+    $("tryKeyword")?.focus();
+    return;
+  }
+  Object.assign(trial, { busy: true, message: "正在搜索…", ok: true, results: null, card_image: "" });
+  renderSearchAside();
+  try {
+    const result = await call("/search/try", {
+      method: "POST",
+      body: JSON.stringify({ keyword, source: trial.source, card: trial.card }),
+    });
+    const data = result.data || {};
+    Object.assign(trial, { ok: true, message: result.message || "", results: data.results || [], card_image: data.card?.image || "" });
+  } catch (error) {
+    Object.assign(trial, { ok: false, message: friendlyError(error), results: null, card_image: "" });
+  } finally {
+    trial.busy = false;
+    if (searchTab === "try") {
+      renderSearchAside();
+      $("tryBtn")?.focus();
+    }
+  }
+}
+
+function searchLogHtml(data) {
+  if (backendIsStale(data, "search_log")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const log = Array.isArray(data.search_log) ? data.search_log : [];
+  let html = '<div class="log-head"><span>聊天里最近的 ' + log.length + " 次检索（最多保留 20 次）</span>" +
+    '<button type="button" class="btn quiet" id="searchLogClear"' + (log.length ? "" : " disabled") + ">" +
+    (logClearArmed ? "再点一次确认清除" : "清除记录") + '</button></div><p class="notice" id="searchLogNotice" role="status"></p>';
+  if (!log.length) return html + '<p class="aside-empty">还没有检索记录。在聊天里搜漫画或看热榜后，会记在这里。</p>';
+  return html + '<ol class="push-log search-log">' + log.map((entry) => {
+    const kind = SEARCH_KIND_NAMES[entry.kind] || "搜索";
+    const title = entry.kind === "trending" ? "热榜" + (entry.range ? " · " + entry.range : "") : "「" + entry.query + "」";
+    const meta = entry.error
+      ? [entry.source]
+      : [entry.source === "全局" ? "全部源" + (entry.sources?.length ? "（" + entry.sources.join("、") + "）" : "") : entry.source,
+        entry.count + " 条", entry.batch];
+    return '<li><div class="loan-head">' + sessionTag(entry.session) + '<time class="loan-time">' + esc(clockText(entry.at)) +
+      '</time></div><div class="push-title"><span class="tag search-kind">' + esc(kind) + "</span> " + esc(title) +
+      '</div><div class="loan-meta">' + esc(meta.filter(Boolean).join(" · ")) + "</div>" +
+      (entry.error ? '<div class="loan-meta search-error">失败：' + esc(entry.error) + "</div>" : "") + "</li>";
+  }).join("") + "</ol>";
+}
+
+async function clearSearchLog(button) {
+  if (!logClearArmed) {
+    logClearArmed = setTimeout(() => {
+      logClearArmed = 0;
+      if (searchTab === "log") renderSearchAside();
+    }, 4000);
+    button.textContent = "再点一次确认清除";
+    button.classList.add("is-armed");
+    return;
+  }
+  clearTimeout(logClearArmed);
+  logClearArmed = 0;
+  button.disabled = true;
+  try {
+    const result = await call("/search/log/clear", { method: "POST", body: "{}" });
+    lastStatus.search_log = [];
+    renderSearchAside();
+    $("searchLogNotice").className = "notice ok";
+    $("searchLogNotice").textContent = result.message || "已清除近期检索记录。";
+  } catch (error) {
+    renderSearchAside();
+    $("searchLogNotice").className = "notice error";
+    $("searchLogNotice").textContent = friendlyError(error);
+  }
+}
+
+function syncSourceRows() {
+  const value = $("cfg_default_source")?.value;
+  for (const row of document.querySelectorAll("#aside_search .source-row")) {
+    row.setAttribute("aria-pressed", String(row.dataset.sourceId === value));
+  }
+}
+
+function pickSource(button) {
+  const select = $("cfg_default_source");
+  if (!select || select.value === button.dataset.sourceId) return;
+  select.value = button.dataset.sourceId;
+  if (select.value !== button.dataset.sourceId) return;
+  select.dispatchEvent(new Event("input", { bubbles: true }));
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function seenMeter(label, used, cap, note) {
+  const pct = cap ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+  return '<div class="meter"><div class="meter-head"><span>' + esc(label) + '</span><span class="meter-num"><b>' +
+    used.toLocaleString("zh-CN") + "</b> / " + cap.toLocaleString("zh-CN") + '</span></div><div class="loan-bar meter-bar' +
+    (pct >= 90 ? " is-full" : "") + '" role="meter" aria-label="' + esc(label) + '查重记录用量" aria-valuemin="0" aria-valuemax="' +
+    cap + '" aria-valuenow="' + Math.min(used, cap) + '"><span style="width:' + pct + '%"></span></div><p class="meter-note">' +
+    esc(note) + "</p></div>";
+}
+
+function seenMemoryHtml(data = lastStatus) {
+  if (backendIsStale(data, "search_memory")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  const memory = data.search_memory;
+  if (!memory) return '<p class="aside-empty">暂时读不到查重记录。</p>';
+  const input = $("cfg_seen_ids_max");
+  const typed = Number(input?.value);
+  const cap = input && input.checkValidity() && typed >= 100 ? typed : memory.cap;
+  const empty = !(memory.tag_seen || memory.tag_pools || memory.artist_pools || memory.artist_seen);
+  return '<div class="meter-pair">' +
+    seenMeter("标签搜索", memory.tag_seen, cap, memory.tag_pools ? memory.tag_pools + " 个标签共用" : "还没有记录") +
+    seenMeter("画师搜索", memory.artist_seen_max, cap, memory.artist_pools
+      ? memory.artist_pools + " 位画师各一份，此为最多的一位" : "还没有记录") +
+    '</div><p class="source-note">记满后丢掉最旧的，「换一批」可能再遇到看过的作品；清空不影响订阅推送。</p>' +
+    '<div class="seen-actions"><button type="button" class="btn quiet" id="seenClearBtn" aria-haspopup="dialog"' + (empty ? " disabled" : "") +
+    '>清空查重记录</button><span class="notice" id="seenNotice" role="status"></span></div>';
+}
+
+function refreshSeenMemory(data = lastStatus) {
+  const box = $("seenMemory");
+  if (!box) return;
+  box.innerHTML = '<div class="seen-head"><p class="kicker aside-kicker">— 查重记录用量</p></div>' + seenMemoryHtml(data);
+  const actions = box.querySelector(".seen-actions");
+  if (actions) box.querySelector(".seen-head").append(actions);
+}
+
+async function clearSeenMemory() {
+  const confirm = $("seenClearConfirm");
+  confirm.disabled = true;
+  try {
+    const result = await call("/search/seen/clear", { method: "POST", body: "{}" });
+    $("seenClearDialog").close();
+    Object.assign(lastStatus, result.data || {});
+    refreshSeenMemory();
+    $("seenNotice").className = "notice ok";
+    $("seenNotice").textContent = result.message || "已清空查重记录。";
+  } catch (error) {
+    $("seenClearError").textContent = friendlyError(error);
+  } finally {
+    confirm.disabled = false;
+  }
+}
+
 /* 借阅：在借登记 */
 function renderReadingAside(data = lastStatus) {
   const aside = $("aside_reading");
@@ -1004,7 +1531,8 @@ function renderReadingAside(data = lastStatus) {
   const reading = data.reading_list || [];
   const pending = data.pending_list || [];
   const count = reading.length + pending.length;
-  let html = asideHead("借阅登记", "在借", ' <span class="aside-count">' + count + "</span>");
+  let html = asideHead("借阅登记", "在借", ' <span class="aside-count">' + count + "</span>") +
+    '<p class="notice" id="loanNotice" role="status"></p><div class="search-panel loan-panel">';
   if (backendIsStale(data, "reading_list")) {
     html += '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
   } else if (!count) {
@@ -1025,7 +1553,7 @@ function renderReadingAside(data = lastStatus) {
       esc(row.session) + '" data-end-kind="pending">撤下</button></li>'
     ).join("") + "</ul>";
   }
-  html += '<p class="notice" id="loanNotice" role="status"></p>';
+  html += "</div>";
   aside.innerHTML = html;
 }
 
@@ -1066,41 +1594,148 @@ function updateLoanLedger() {
 /* 通告：订阅巡查 */
 const KIND_NAMES = { work: "作品", tag: "标签", artist: "画师" };
 
-function renderPushAside(data = lastStatus) {
+const PUSH_TABS = [["check", "巡查"], ["log", "最近通告"], ["fail", "异常订阅"]];
+let pushTab = "check";
+let polling = false;
+const testPush = { session: "", busy: false, message: "", ok: true };
+
+function renderPushAside(data = lastStatus, { progressOnly = false } = {}) {
   const aside = $("aside_subscriptions");
   if (!aside) return;
+  const focused = aside.contains(document.activeElement) ? document.activeElement.id : "";
+  const scroll = $("pushTab_panel")?.scrollTop || 0;
   const check = data.subscription_check || {};
   const busy = !!(check.running || check.queued);
-  const log = data.push_log || [];
-  let html = asideHead("巡查", "订阅检查");
-  html += '<dl class="check-grid"><div><dt>上次检查</dt><dd>' + esc(clockText(check.last_finished)) +
+  const fails = Array.isArray(data.subscription_failures) ? data.subscription_failures : [];
+  const tabs = PUSH_TABS.map(([id, text]) => [id, text, id === "fail" && fails.length ? ' <span class="tab-count is-bad">' + fails.length + "</span>" : ""]);
+  const body = pushTab === "log" ? pushLogHtml(data) : pushTab === "fail" ? pushFailHtml(data, fails) : pushCheckHtml(data, check, busy);
+  aside.innerHTML = tabsHtml(tabs, pushTab, "pushTab_", "data-push-tab", "通告附页") +
+    '<div class="search-panel" id="pushTab_panel" role="tabpanel" aria-labelledby="pushTab_' + pushTab + '">' + body + "</div>";
+  if (progressOnly) {
+    if (focused) $(focused)?.focus({ preventScroll: true });
+    $("pushTab_panel").scrollTop = scroll;
+  } else {
+    refreshTestPush(data);
+  }
+  if (busy && !polling) pollCheck(1);
+}
+
+function selectPushTab(id, focus = false) {
+  if (!PUSH_TABS.some(([tab]) => tab === id)) return;
+  pushTab = id;
+  renderPushAside();
+  if (focus) $("pushTab_" + id)?.focus();
+}
+
+function pushCheckHtml(data, check, busy) {
+  const progress = check.progress;
+  let html = '<dl class="check-grid"><div><dt>上次检查</dt><dd>' + esc(clockText(check.last_finished)) +
     '<small>' + esc(relativeText(check.last_finished)) + "</small></dd></div><div><dt>结果</dt><dd>" +
     (check.last_finished ? "检查 " + (check.checked ?? 0) + " 项 · 推送 " + (check.pushed ?? 0) + " 项" : "—") +
+    (check.last_finished && check.pending ? '<small class="is-new-text">' + check.pending + " 项待推送</small>" : "") +
     "</dd></div><div><dt>下次检查</dt><dd>" + (busy ? "检查中…" : esc(clockText(check.next_at)) +
     '<small>' + esc(relativeText(check.next_at)) + "</small>") + "</dd></div></dl>";
-  if (backendIsStale(data, "subscription_check")) html += '<p class="check-note">' + esc(STALE_BACKEND) + "</p>";
+  if (busy && progress && progress.total) {
+    const pct = Math.round((Math.min(progress.done, progress.total) / progress.total) * 100);
+    html += '<div class="round-progress"><div class="meter-head"><span>正在检查 <b>' + progress.done + " / " + progress.total +
+      '</b></span><span class="meter-num">' + pct + '%</span></div><div class="loan-bar" role="progressbar" aria-label="本轮检查进度" aria-valuemin="0" aria-valuemax="' +
+      progress.total + '" aria-valuenow="' + progress.done + '"><span style="width:' + pct + '%"></span></div><p class="meter-note">' +
+      esc(progress.title || "准备中…") + "</p></div>";
+  } else if (busy && check.queued) {
+    html += '<p class="check-note">已排队，马上开始。</p>';
+  }
+  if (backendIsStale(data, "subscription_failures")) html += '<p class="check-note">' + esc(STALE_BACKEND) + "</p>";
   if (check.error) html += '<p class="notice error">上次检查出错：' + esc(check.error) + "</p>";
   if (check.push_enabled === false) {
-    html += '<p class="check-note">自动推送已关闭。待推送的更新会保留，也可以在聊天里说「马上检查更新」。</p>';
+    html += '<p class="check-note">自动推送已关闭。点「立即检查」会把查到的更新发送到对应的聊天会话。</p>';
+  } else if (check.quiet_now) {
+    html += '<p class="check-note">现在是免打扰时段（' + esc(check.quiet_hours) + "），查到的更新到 " + esc(clockText(check.quiet_end)) +
+      " 后补发。点「立即检查」会马上推送，不受免打扰限制。</p>";
   }
+  if (check.merge_push) html += '<p class="check-note quiet">合并推送已开启：同一会话的多部作品更新会合成一条消息。</p>';
   html += '<div class="check-actions"><button type="button" class="btn primary" id="checkNowBtn"' +
     (busy || check.loop_alive === false ? " disabled" : "") + ">" + (busy ? "检查中…" : "立即检查") +
     '</button><span class="notice" id="checkNotice" role="status"></span></div>';
-  html += '<p class="kicker aside-kicker aside-sub">— 最近通告</p>';
-  if (!log.length) {
-    html += '<p class="aside-empty">还没有推送记录。检查到新章节或新作品并推送后，会记在这里。</p>';
-  } else {
-    html += '<ol class="push-log">' + log.slice(0, 8).map((entry) => {
-      const kind = KIND_NAMES[entry.kind] || "作品";
-      const title = entry.kind === "work" ? "《" + entry.title + "》" : kind + "「" + entry.title + "」";
-      const unit = entry.kind === "work" ? " 章" : " 部";
-      const items = (entry.items || []).join("、") + (entry.count > (entry.items || []).length ? " 等" : "");
-      return '<li><div class="loan-head">' + sessionTag(entry.session) + '<time class="loan-time">' +
-        esc(clockText(entry.at)) + '</time></div><div class="push-title">' + esc(title) + " 新增 " + (entry.count ?? 0) +
-        unit + '</div><div class="loan-meta">' + esc(items) + "</div></li>";
-    }).join("") + "</ol>";
+  return html;
+}
+
+function pushLogHtml(data) {
+  const log = data.push_log || [];
+  if (!log.length) return '<p class="aside-empty">还没有推送记录。检查到新章节或新作品并推送后，会记在这里。</p>';
+  return '<ol class="push-log">' + log.map((entry) => {
+    const kind = KIND_NAMES[entry.kind] || "作品";
+    const title = entry.kind === "work" ? "《" + entry.title + "》" : kind + "「" + entry.title + "」";
+    const unit = entry.kind === "work" ? " 章" : " 部";
+    const items = (entry.items || []).join("、") + (entry.count > (entry.items || []).length ? " 等" : "");
+    return '<li><div class="loan-head">' + sessionTag(entry.session) + '<time class="loan-time">' +
+      esc(clockText(entry.at)) + '</time></div><div class="push-title">' + esc(title) + " 新增 " + (entry.count ?? 0) +
+      unit + '</div><div class="loan-meta">' + esc(items) + "</div></li>";
+  }).join("") + "</ol>";
+}
+
+function pushFailHtml(data, fails) {
+  if (backendIsStale(data, "subscription_failures")) return '<p class="aside-empty">' + esc(STALE_BACKEND) + "</p>";
+  if (!fails.length) return '<p class="aside-empty">最近没有检查、推送或保存订阅状态的异常。</p>';
+  return '<p class="source-note fail-lede">异常处理成功后会自动移出这里。</p><ol class="push-log">' + fails.map((f) => {
+    const kind = KIND_NAMES[f.kind] || "作品";
+    const title = f.kind === "work" ? "《" + f.title + "》" : kind + "「" + f.title + "」";
+    const stage = { push: "推送失败", checkpoint: "已发送 · 待保存" }[f.stage] || "检查失败";
+    const since = f.count > 1 ? "从 " + clockText(f.since) + " 起 · 连续 " + f.count + " 次" : clockText(f.last_at);
+    return '<li><div class="loan-head">' + sessionTag(f.session) + '<time class="loan-time">' + esc(since) + '</time></div><div class="push-title"><span class="tag is-new">' +
+      stage + "</span> " + esc(title) + '</div><div class="loan-meta">' + esc(f.source || "") + '</div><div class="loan-meta search-error">' + esc(f.error) +
+      (f.stage === "push" ? "。可以到左边用「测试推送」确认机器人能否在这个会话发消息。" : "") + "</div></li>";
+  }).join("") + "</ol>";
+}
+
+function subscribedSessions(data = lastStatus) {
+  const seen = new Map();
+  for (const key of ["subscriptions", "artist_subscriptions", "tag_subscriptions"]) {
+    for (const group of data[key] || []) {
+      if (group.session && !seen.has(group.session)) seen.set(group.session, 0);
+      if (group.session) seen.set(group.session, seen.get(group.session) + (group.items || []).length);
+    }
   }
-  aside.innerHTML = html;
+  return [...seen.entries()];
+}
+
+function refreshTestPush(data = lastStatus) {
+  const box = $("testPushBox");
+  if (!box) return;
+  const sessions = subscribedSessions(data);
+  if (!sessions.some(([session]) => session === testPush.session)) testPush.session = sessions[0]?.[0] || "";
+  let html = '<div class="seen-head"><p class="kicker aside-kicker">— 测试推送</p></div>';
+  if (backendIsStale(data, "subscription_failures")) {
+    box.innerHTML = html + '<p class="source-note">' + esc(STALE_BACKEND) + "</p>";
+    return;
+  }
+  if (!sessions.length) {
+    box.innerHTML = html + '<p class="source-note">还没有订阅。有会话订阅后，可以在这里给它发一条测试通告。</p>';
+    return;
+  }
+  html += '<div class="try-form test-push-form"><select class="control" id="testPushSession" aria-label="测试推送的会话">' + sessions.map(([session, count]) => {
+    const info = describeSession(session);
+    return '<option value="' + esc(session) + '"' + (session === testPush.session ? " selected" : "") + ">" + esc(info.label + " · " + count + " 项订阅") + "</option>";
+  }).join("") + '</select><button type="button" class="btn" id="testPushBtn"' + (testPush.busy ? " disabled" : "") + ">" +
+    (testPush.busy ? "发送中…" : "发送测试通告") + "</button></div>" +
+    (testPush.message ? '<p class="notice ' + (testPush.ok ? "ok" : "error") + '">' + esc(testPush.message) + "</p>"
+      : '<p class="source-note">给选中的会话发一条文字消息，确认机器人能在那里推送。不影响订阅记录。</p>');
+  box.innerHTML = html;
+}
+
+async function sendTestPush() {
+  testPush.session = $("testPushSession")?.value || testPush.session;
+  Object.assign(testPush, { busy: true, message: "" });
+  refreshTestPush();
+  try {
+    const result = await call("/subscriptions/test-push", { method: "POST", body: JSON.stringify({ session: testPush.session }) });
+    Object.assign(testPush, { ok: true, message: result.message || "已发送。" });
+  } catch (error) {
+    Object.assign(testPush, { ok: false, message: friendlyError(error) });
+  } finally {
+    testPush.busy = false;
+    refreshTestPush();
+    $("testPushBtn")?.focus();
+  }
 }
 
 async function checkNow() {
@@ -1123,15 +1758,39 @@ async function checkNow() {
 
 function pollCheck(round) {
   clearTimeout(checkPoll);
+  polling = true;
   checkPoll = setTimeout(async () => {
-    await loadStatus();
+    try {
+      let response;
+      try {
+        response = await call("/subscriptions/status");
+      } catch (error) {
+        if (!isMissingRouteError(error)) throw error;
+        response = await call("/status");
+      }
+      const { subscription_check, subscription_failures, push_log } = response.data || {};
+      Object.assign(lastStatus, { subscription_check, subscription_failures, push_log });
+      if (!$("aside_subscriptions")?.closest("[hidden]")) {
+        renderPushAside(lastStatus, { progressOnly: true });
+      }
+    } catch (error) {
+      const notice = $("checkNotice");
+      if (notice) {
+        notice.className = "notice error";
+        notice.textContent = friendlyError(error);
+      }
+    }
     const check = lastStatus.subscription_check || {};
-    if ((check.running || check.queued) && round < 40) pollCheck(round + 1);
+    // 后台一轮可能要好几分钟（例如源站超时），最多跟 15 分钟。
+    if ((check.running || check.queued) && round < 300) pollCheck(round + 1);
+    else polling = false;
   }, round ? 3000 : 1500);
 }
 
 function renderAsides(data) {
   if (data) lastStatus = data;
+  renderConnAside();
+  renderSearchAside();
   renderReadingAside();
   renderPushAside();
   if (!$("aside_cards")?.childElementCount) renderCardsAside();
@@ -1166,11 +1825,71 @@ function wireAsides() {
       endLoan(target);
     } else if (target.id === "checkNowBtn") {
       checkNow();
+    } else if (target.dataset.sourceId) {
+      pickSource(target);
+    } else if (target.dataset.pushTab) {
+      selectPushTab(target.dataset.pushTab);
+    } else if (target.id === "testPushBtn") {
+      sendTestPush();
+    } else if (target.dataset.connTab) {
+      selectConnTab(target.dataset.connTab);
+    } else if (target.id === "connTestBtn") {
+      runConnTest();
+    } else if (target.id === "serverRefresh") {
+      loadServerInfo(true);
+    } else if (target.id === "cacheRefresh") {
+      cacheInfo.message = "";
+      loadCacheStats();
+    } else if (target.dataset.cacheKind) {
+      openCacheClear(target.dataset.cacheKind);
+    } else if (target.dataset.searchTab) {
+      selectSearchTab(target.dataset.searchTab);
+    } else if (target.id === "tryBtn") {
+      runTrial();
+    } else if (target.id === "tryCardOpen") {
+      $("previewLightboxImg").src = trial.card_image;
+      $("previewLightbox").showModal();
+    } else if (target.id === "searchLogClear") {
+      clearSearchLog(target);
+    } else if (target.id === "seenClearBtn") {
+      $("seenClearError").textContent = "";
+      $("seenClearDialog").showModal();
     } else if (target.id === "cardPreviewOpen") {
       openPreviewLightbox();
     }
   });
   $("previewLightbox").addEventListener("click", () => $("previewLightbox").close());
+  $("seenClearCancel").addEventListener("click", () => $("seenClearDialog").close());
+  $("cacheClearCancel").addEventListener("click", () => $("cacheClearDialog").close());
+  $("cacheClearConfirm").addEventListener("click", clearCache);
+  $("configFields").addEventListener("keydown", (event) => {
+    if (event.target.id === "tryKeyword" && event.key === "Enter") {
+      event.preventDefault();
+      runTrial();
+    } else if (event.target.dataset?.pushTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const ids = PUSH_TABS.map(([id]) => id);
+      const at = ids.indexOf(event.target.dataset.pushTab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? ids.length - 1
+        : (at + (event.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
+      selectPushTab(ids[next], true);
+    } else if (event.target.dataset?.connTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const ids = CONN_TABS.map(([id]) => id);
+      const at = ids.indexOf(event.target.dataset.connTab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? ids.length - 1
+        : (at + (event.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
+      selectConnTab(ids[next], true);
+    } else if (event.target.dataset?.searchTab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const ids = SEARCH_TABS.map(([id]) => id);
+      const at = ids.indexOf(event.target.dataset.searchTab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? ids.length - 1
+        : (at + (event.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
+      selectSearchTab(ids[next], true);
+    }
+  });
+  $("seenClearConfirm").addEventListener("click", clearSeenMemory);
 }
 
 /* ---------- 启动 ---------- */
@@ -1202,6 +1921,23 @@ $("configForm").addEventListener("input", (event) => {
   if (["cfg_card_style", "cfg_card_cover_mode", "cfg_card_hide_cover_in_group"].includes(event.target.id)) {
     schedulePreview(0);
   }
+  if (event.target.id === "cfg_default_source") syncSourceRows();
+  if (/^cfg_(suwayomi_|request_timeout)/.test(event.target.id) && connTab === "check") {
+    const scope = document.querySelector("#aside_connection .check-scope");
+    if (scope) scope.innerHTML = connectionEdited() ? "将用左边<b>未保存</b>的设置测试，测试不会保存" : "将用当前保存的设置测试";
+  }
+  if (event.target.id === "testPushSession") {
+    testPush.session = event.target.value;
+    testPush.message = "";
+    return;
+  }
+  if (["tryKeyword", "trySource", "tryCard"].includes(event.target.id)) {
+    trial.keyword = $("tryKeyword")?.value ?? trial.keyword;
+    trial.source = $("trySource")?.value ?? trial.source;
+    trial.card = !!$("tryCard")?.checked;
+    return;
+  }
+  if (event.target.id === "cfg_seen_ids_max") refreshSeenMemory();
   showNotice("");
   updateActions();
 });

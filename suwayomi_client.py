@@ -17,11 +17,11 @@ class ConnectionSettings:
 
 
 class SuwayomiClient:
-    def __init__(self, user_agent: str) -> None:
+    def __init__(self, user_agent: str, *, follow_redirects: bool = True) -> None:
         self._http = httpx.Client(
             headers={"User-Agent": user_agent},
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-            follow_redirects=True,
+            follow_redirects=follow_redirects,
         )
         self._token_lock = Lock()
         self._token_settings: ConnectionSettings | None = None
@@ -64,7 +64,32 @@ class SuwayomiClient:
                 },
                 headers={"Accept": "application/json"},
                 timeout=self._remaining(deadline),
+                follow_redirects=False,
             )
+            if self._http.follow_redirects:
+                origin = response.request.url
+                for _ in range(self._http.max_redirects):
+                    redirect = response.next_request
+                    if redirect is None:
+                        break
+                    target = redirect.url
+                    if (target.scheme, target.host, target.port) != (
+                        origin.scheme,
+                        origin.host,
+                        origin.port,
+                    ):
+                        raise RuntimeError(
+                            "JWT 登录接口重定向到了其他地址，请填写最终的 Suwayomi 服务地址。"
+                        )
+                    redirect.extensions["timeout"] = httpx.Timeout(
+                        self._remaining(deadline)
+                    ).as_dict()
+                    response = self._http.send(redirect, follow_redirects=False)
+                if response.next_request is not None:
+                    raise httpx.TooManyRedirects(
+                        "Too many redirects during Suwayomi JWT login",
+                        request=response.request,
+                    )
             response.raise_for_status()
             data = response.json()
             if errors := data.get("errors"):
